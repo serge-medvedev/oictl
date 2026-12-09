@@ -5,7 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"strings"
+)
+
+var (
+	channelWebhookURLPattern = regexp.MustCompile(`https?://[^\s"']*/api/v1/channels/webhooks/[^\s"']+`)
+	webhookTokenFieldPattern = regexp.MustCompile(`("(?:token|webhook_token|webhookToken|webhook_token_hash)"\s*:\s*")[^"]+(")`)
+	webhookURLFieldPattern   = regexp.MustCompile(`("(?:url|webhook_url|destination_url|callback_url|target_url)"\s*:\s*")[^"]+(")`)
 )
 
 // openSecureOutput restricts an existing destination before truncating it or

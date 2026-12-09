@@ -22,8 +22,8 @@ The CLI SHALL provide commands to list files, search files, and count files acce
 - **THEN** the CLI displays the returned file list response
 
 #### Scenario: Files are searched
-- **WHEN** the user runs `oictl files search --query report`
-- **THEN** the CLI submits the query to the file search endpoint and prints matching files
+- **WHEN** the user runs `oictl files search --filename report`
+- **THEN** the CLI submits the filename filter to the file search endpoint and prints matching files
 
 ### Requirement: File inspection and processing status
 The CLI SHALL provide commands to inspect a file record and fetch processing status by file identifier.

@@ -1,7 +1,7 @@
 # tasks-control Specification
 
 ## Purpose
-TBD - created by archiving change add-task-config-control. Update Purpose after archive.
+Define commands for inspecting and updating Open WebUI task configuration under the tasks command family.
 ## Requirements
 ### Requirement: Task configuration inspection
 The CLI SHALL provide a command to inspect Open WebUI task configuration through the tasks API.
@@ -29,10 +29,10 @@ The CLI SHALL provide a command to update Open WebUI task configuration through 
 - **AND** the change corresponds to Open WebUI config keys `task.model.default` and `task.model.external`
 
 ### Requirement: Task model configuration resource boundary
-The CLI SHALL expose task model selection as task configuration and SHALL NOT introduce a separate task-model attachment resource for this change.
+The CLI SHALL expose task model selection as task configuration under `oictl tasks` and SHALL NOT introduce a separate `task-model` or `task-models` resource family.
 
 #### Scenario: Separate task model resource is not added
 - **WHEN** task model configuration support is implemented
 - **THEN** the documented command surface uses `oictl tasks config get` and `oictl tasks config set`
-- **AND** it does not add `oictl task-model`, `oictl task-models`, or task-model attachment commands
+- **AND** it does not add `oictl task-model` or `oictl task-models` resource families
 

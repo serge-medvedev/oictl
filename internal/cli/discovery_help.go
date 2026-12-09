@@ -13,6 +13,13 @@ import (
 type actionHelp struct{ arguments, purpose string }
 
 var actionHelpReferences = map[string]actionHelp{
+	"knowledge reindex":                         {"", "Reindex knowledge files."},
+	"knowledge metadata-reindex":                {"", "Reindex knowledge metadata."},
+	"knowledge get":                             {"<knowledge-id>", "Get a knowledge base."},
+	"knowledge export":                          {"<knowledge-id>", "Export a knowledge base."},
+	"knowledge delete":                          {"<knowledge-id>", "Delete a knowledge base."},
+	"knowledge reset":                           {"<knowledge-id>", "Reset a knowledge base."},
+	"knowledge dirs delete":                     {"<knowledge-id> <dir-id>", "Delete a knowledge directory."},
 	"analytics daily":                           {"", "Inspect daily analytics."},
 	"analytics messages":                        {"", "Inspect message analytics. Selector precedence is chat > model > user, not AND; chat ignores dates/skip/limit, user ignores dates, model uses dates/skip/limit. No selector returns []."},
 	"analytics models":                          {"", "Inspect model analytics, or select a model report below."},
@@ -33,43 +40,43 @@ var actionHelpReferences = map[string]actionHelp{
 	"auth oauth-config get":                     {"", "Get OAuth settings."},
 	"automations list":                          {"", "List scheduled automations with --page and optional --status; --limit and --skip are not supported (runs list supports offsets)."},
 	"automations get":                           {"<automation-id>", "Get one automation."},
-	"automations delete":                        {"<automation-id> (--yes | --confirm)", "Delete one automation."},
+	"automations delete":                        {"<automation-id> --yes", "Delete one automation."},
 	"automations toggle":                        {"<automation-id>", "Toggle an automation's enabled state."},
 	"automations run":                           {"<automation-id>", "Run an automation."},
 	"automations runs list":                     {"<automation-id>", "List runs of an automation."},
 	"channels list":                             {"", "List accessible channels."},
 	"channels get":                              {"<channel-id>", "Get one channel."},
-	"channels delete":                           {"<channel-id> (--yes | --confirm)", "Delete a channel."},
+	"channels delete":                           {"<channel-id> --yes", "Delete a channel."},
 	"channels members list":                     {"<channel-id>", "List channel members."},
 	"channels messages list":                    {"<channel-id>", "List channel messages."},
 	"channels messages get":                     {"<channel-id> <message-id>", "Get one channel message."},
 	"channels messages data":                    {"<channel-id> <message-id>", "Get a message's data object."},
 	"channels messages thread":                  {"<channel-id> <message-id>", "List replies in a message thread."},
-	"channels messages delete":                  {"<channel-id> <message-id> (--yes | --confirm)", "Delete a channel message."},
+	"channels messages delete":                  {"<channel-id> <message-id> --yes", "Delete a channel message."},
 	"channels pins list":                        {"<channel-id>", "List pinned channel messages."},
 	"channels pins set":                         {"<channel-id> <message-id>", "Pin a channel message."},
 	"channels pins unset":                       {"<channel-id> <message-id>", "Unpin a channel message."},
 	"chats list":                                {"", "List chats. Choose at most one scope: --user-id, --folder-id, or --archived. --page selects a server-sized page; --limit and --skip are not supported."},
-	"chats search":                              {"--query TEXT | --q TEXT", "Search chats; --query (alias --q) is required. --page selects a page; --limit and --skip are not supported."},
+	"chats search":                              {"--query TEXT", "Search chats; --query is required. --page selects a page; --limit and --skip are not supported."},
 	"chats get":                                 {"<chat-id>", "Get one chat."},
 	"chats export":                              {"", "Export own chats as NDJSON; --chat-id selects one chat. --all-users selects database-wide JSON instead; it cannot be combined with --chat-id."},
 	"chats share":                               {"<chat-id>", "Share a chat."},
 	"chats archive":                             {"<chat-id>", "Archive or unarchive a chat."},
 	"chats pin":                                 {"<chat-id>", "Pin or unpin a chat."},
-	"chats delete":                              {"<chat-id> (--yes | --confirm)", "Delete a chat."},
+	"chats delete":                              {"<chat-id> --yes", "Delete a chat."},
 	"chats tags get":                            {"<chat-id>", "Get a chat's tags."},
 	"config export":                             {"", "Export configuration."},
 	"config namespace":                          {"<namespace>", "Get one configuration namespace."},
 	"config connections get":                    {"", "Get connection settings."},
 	"config tool-servers get":                   {"", "Get tool server settings."},
 	"config terminal-servers get":               {"", "Get terminal server settings."},
-	"config terminal-servers access-grants get": {"<connection-id-or-name>", "Get a terminal server connection's access grants; --out writes the result to a file instead of stdout."},
+	"config terminal-servers access-grants get": {"<connection-id>", "Get a terminal server connection's access grants; --out writes the result to a file instead of stdout."},
 	"config code-execution get":                 {"", "Get code execution settings."},
 	"config models get":                         {"", "Get model settings."},
 	"config models defaults":                    {"", "Get default model settings."},
 	"config banners get":                        {"", "Get banner settings."},
 	"files list":                                {"", "List files."},
-	"files search":                              {"", "Search files by --filename or --query; the default filename pattern is *."},
+	"files search":                              {"", "Search files by --filename; the default filename pattern is *."},
 	"files count":                               {"", "Count files."},
 	"files get":                                 {"<file-id>", "Get file metadata."},
 	"files status":                              {"<file-id>", "Get file processing status."},
@@ -82,7 +89,7 @@ var actionHelpReferences = map[string]actionHelp{
 	"files delete-all":                          {"", "Delete all files."},
 	"functions list":                            {"", "List functions; --type filter selects filters."},
 	"functions get":                             {"<function-id>", "Get a function's source and metadata."},
-	"functions delete":                          {"<function-id> (--yes | --confirm)", "Delete a function."},
+	"functions delete":                          {"<function-id> --yes", "Delete a function."},
 	"functions export":                          {"", "Export functions; --include-valves includes valve values."},
 	"functions load-url":                        {"<url>", "Load function source from a URL."},
 	"functions toggle":                          {"<function-id>", "Toggle a function's active state."},
@@ -96,7 +103,7 @@ var actionHelpReferences = map[string]actionHelp{
 	"groups info":                               {"<group-id>", "Get native group information."},
 	"groups export":                             {"<group-id>", "Export a native group."},
 	"groups preview":                            {"<group-id>", "Preview access controlled by a native group."},
-	"groups delete":                             {"<group-id> (--yes | --confirm)", "Delete a native group."},
+	"groups delete":                             {"<group-id> --yes", "Delete a native group."},
 	"groups users list":                         {"<group-id>", "List users in a native group."},
 	"knowledge list":                            {"", "List knowledge bases."},
 	"knowledge search":                          {"", "Search knowledge bases."},
@@ -126,21 +133,21 @@ var actionHelpReferences = map[string]actionHelp{
 	"scim schemas":                              {"", "List SCIM schemas."},
 	"scim users list":                           {"", "List SCIM users."},
 	"scim users get":                            {"<id>", "Get one SCIM user."},
-	"scim users delete":                         {"<id> (--yes | --confirm)", "Delete one SCIM user."},
+	"scim users delete":                         {"<id> --yes", "Delete one SCIM user."},
 	"scim groups list":                          {"", "List SCIM groups."},
 	"scim groups get":                           {"<id>", "Get one SCIM group."},
-	"scim groups delete":                        {"<id> (--yes | --confirm)", "Delete one SCIM group."},
+	"scim groups delete":                        {"<id> --yes", "Delete one SCIM group."},
 	"skills list":                               {"", "List skills with optional filters."},
 	"skills get":                                {"<skill-id>", "Get root content, access metadata and version_id for an update; this detail response is not a package backup (supporting file bytes are absent)."},
-	"skills delete":                             {"<skill-id> (--yes | --confirm)", "Delete one skill."},
+	"skills delete":                             {"<skill-id> --yes", "Delete one skill."},
 	"skills toggle":                             {"<skill-id>", "Toggle a skill's active state."},
 	"skills export":                             {"[<skill-id>]", "Export all skills or one skill as JSON package data including supporting files. Packages contain id/name/description/meta/files/is_active, not ACL grants, owner, history or version_id. --format manifest requires a skill ID and --out; it is SKILL.md-only Markdown with bounded frontmatter, not a package backup. Use get/access-update separately for ACL inspection/restoration."},
 	"tasks config get":                          {"", "Get task configuration."},
-	"tasks skills attach":                       {"<skill-id-or-name>...", "Attach skills to the configured default task model, or the external task model with --external."},
+	"tasks skills attach":                       {"<skill-id>...", "Attach skills to the configured default task model, or the external task model with --external."},
 	"tools list":                                {"", "List tools."},
 	"tools get":                                 {"<tool-id>", "Get one tool."},
 	"tools delete":                              {"<tool-id>", "Delete one tool."},
-	"tools export":                              {"[<tool-id>]", "Export raw tool records, or Tool manifests with --manifest; --directory/--dir writes separate manifest files."},
+	"tools export":                              {"[<tool-id>]", "Export raw tool records, or Tool manifests with --manifest; --directory writes separate manifest files."},
 	"tools valves get":                          {"<tool-id>", "Get global tool valve values."},
 	"tools valves spec":                         {"<tool-id>", "Inspect the global tool valve schema."},
 	"tools valves user get":                     {"<tool-id>", "Get tool valve values for the authenticated user."},
@@ -148,16 +155,16 @@ var actionHelpReferences = map[string]actionHelp{
 	"users list":                                {"", "List users with optional query, pagination, and ordering."},
 	"users search":                              {"", "Search users with optional query, pagination, and ordering."},
 	"users get":                                 {"<user-id>", "Get one user."},
-	"users delete":                              {"<user-id> (--yes | --confirm)", "Delete one user."},
+	"users delete":                              {"<user-id> --yes", "Delete one user."},
 	"users settings get":                        {"", "Get the authenticated user's settings."},
 	"webhooks channels list":                    {"<channel-id>", "List incoming webhooks for a channel."},
 	"webhooks channels get":                     {"<channel-id> <webhook-id>", "Get one incoming channel webhook."},
-	"webhooks channels delete":                  {"<channel-id> <webhook-id> (--yes | --confirm)", "Delete an incoming channel webhook."},
-	"webhooks channels url":                     {"<channel-id> <webhook-id> --show-url", "Show an incoming webhook URL; --show-url is required."},
+	"webhooks channels delete":                  {"<channel-id> <webhook-id> --yes", "Delete an incoming channel webhook."},
+	"webhooks channels url":                     {"<channel-id> <webhook-id> (--show-url | --out PATH)", "Show an incoming webhook URL, or write it to a file."},
 	"webhooks events list":                      {"", "List event webhooks."},
 	"webhooks events catalog":                   {"", "List supported event types."},
 	"webhooks events get":                       {"<webhook-id>", "Get one event webhook."},
-	"webhooks events delete":                    {"<webhook-id> (--yes | --confirm)", "Delete one event webhook."},
+	"webhooks events delete":                    {"<webhook-id> --yes", "Delete one event webhook."},
 	"webhooks events enable":                    {"<webhook-id>", "Enable an event webhook."},
 	"webhooks events disable":                   {"<webhook-id>", "Disable an event webhook."},
 }
@@ -188,19 +195,12 @@ func helpChildren(path string) []string {
 	return result
 }
 
-// Match fixed command words only until a leaf; everything after that is an
-// operand. knowledge sync deliberately owns an unbounded action operand.
+// Match fixed command words until a leaf; later tokens are operands.
 func contextualHelpPath(pos []string) (string, error) {
 	path := ""
-	for i, word := range pos {
-		if word == "help" && (i == 0 || i == 1 || (i == 2 && (path == "tools valves" || path == "functions valves"))) {
-			return path, nil
-		}
+	for _, word := range pos {
 		children := helpChildren(path)
 		if len(children) == 0 {
-			return path, nil
-		}
-		if path == "knowledge sync" && word != "diff" && word != "cleanup" {
 			return path, nil
 		}
 		found := false
@@ -218,31 +218,23 @@ func contextualHelpPath(pos []string) (string, error) {
 	return path, nil
 }
 
-func (a *App) printContextualHelp(ctx context.Context, args []string) (bool, int) {
-	pos, help := jsonHelpPositionals(args)
-	if !help {
-		return false, 0
-	}
-	// Version is handled after global syntax has been parsed, including appended help.
-	if len(pos) > 0 && (pos[0] == "version" || pos[0] == "--version" || pos[0] == "-v") {
-		return false, 0
-	}
+func (a *App) printCommandHelp(ctx context.Context, pos []string) int {
 	path, err := contextualHelpPath(pos)
 	if err != nil {
 		fmt.Fprintln(a.err, err)
 		a.printHelpHint(a.err, path)
-		return true, 1
+		return 1
 	}
 	if path == "" {
 		a.printHelp(a.out)
-		fmt.Fprintln(a.out, "\nCommand help: oictl <command> --help (or -h).")
-		return true, 0
+		fmt.Fprintln(a.out, "\nCommand help: oictl <command> --help.")
+		return 0
 	}
 	if !strings.Contains(path, " ") && path != "api" {
 		// Reuse each existing family's authored overview through its inert bare form.
-		code := a.Run(ctx, []string{path})
-		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help (or -h).\n", path)
-		return true, code
+		code := a.runCommand(ctx, globalOptions{}, commandFlags{}, []string{path})
+		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help.\n", path)
+		return code
 	}
 	if path == "tools valves" || path == "functions valves" {
 		resource := strings.Fields(path)[0]
@@ -251,10 +243,10 @@ func (a *App) printContextualHelp(ctx context.Context, args []string) (bool, int
 			id = "function-id"
 		}
 		a.printValvesHelp(resource, id)
-		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help (or -h).\n", path)
-		return true, 0
+		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help.\n", path)
+		return 0
 	}
-	if _, ok := jsonInputReferences[path]; ok {
+	if ref, ok := jsonInputReferences[path]; ok {
 		words := strings.Fields(path)
 		verb := words[len(words)-1]
 		subject := strings.Join(words[:len(words)-1], " ")
@@ -265,9 +257,9 @@ func (a *App) printContextualHelp(ctx context.Context, args []string) (bool, int
 		} else {
 			fmt.Fprintf(a.out, "%s %s.\n\n", strings.ToUpper(verb[:1])+verb[1:], subject)
 		}
-		a.printJSONInputHelp(args)
+		a.printJSONInputHelp(path, ref)
 		a.printActionOptions(a.out, path)
-		return true, 0
+		return 0
 	}
 	ref, leaf := actionHelpReferences[path]
 	children := helpChildren(path)
@@ -276,18 +268,15 @@ func (a *App) printContextualHelp(ctx context.Context, args []string) (bool, int
 	} else {
 		fmt.Fprintf(a.out, "Manage %s.\n\nUsage:\n  oictl %s <command>\n", path, path)
 	}
-	if path == "knowledge sync" {
-		fmt.Fprintln(a.out, "  oictl knowledge sync <action> <knowledge-id>\n\nThe action is forwarded as supplied; documented actions follow.")
-	}
 	if len(children) > 0 {
 		fmt.Fprintln(a.out, "\nCommands:")
 		for _, child := range children {
 			fmt.Fprintf(a.out, "  %s\n", child)
 		}
-		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help (or -h).\n", path)
+		fmt.Fprintf(a.out, "\nChild help: oictl %s <command> --help.\n", path)
 	}
 	a.printActionOptions(a.out, path)
-	return true, 0
+	return 0
 }
 
 func (a *App) printHelpHint(w io.Writer, path string) {
@@ -302,11 +291,11 @@ func (a *App) printActionOptions(w io.Writer, path string) {
 	names := allowedCommandFlags(strings.Fields(path))
 	fmt.Fprintln(w, "\nOptions:")
 	for _, name := range strings.Fields(names) {
-		if isBooleanCommandFlag(name) || (path == "tools export" && name == "manifest") {
+		if isBooleanCommandFlag(name) {
 			fmt.Fprintf(w, "  --%s[=true|false]\n", name)
 		} else {
 			fmt.Fprintf(w, "  --%s VALUE\n", name)
 		}
 	}
-	fmt.Fprintln(w, "  --help, -h        Show this action's help\n\nGlobal options:\n  --profile NAME  --base-url URL (or --url URL)  --token TOKEN\n  --output FORMAT  --timeout DURATION  --out PATH")
+	fmt.Fprintln(w, "  --help        Show this action's help\n\nGlobal options:\n  --profile NAME  --base-url URL  --token TOKEN\n  --output FORMAT  --timeout DURATION  --out PATH")
 }

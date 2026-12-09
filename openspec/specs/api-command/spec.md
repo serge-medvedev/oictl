@@ -15,10 +15,10 @@ The CLI SHALL expose `oictl api` as a low-level command for making HTTP requests
 - **THEN** the help output describes the required endpoint argument and supported request flags
 
 ### Requirement: API command resolves the target Open WebUI URL
-The API command SHALL resolve the Open WebUI base URL from an explicit `--url` flag or the `OPEN_WEBUI_URL` environment variable, with the flag taking precedence.
+The API command SHALL resolve the Open WebUI base URL from an explicit `--base-url` flag, the `OPEN_WEBUI_URL` environment variable, or the selected profile, in that precedence order.
 
-#### Scenario: URL flag is supplied
-- **WHEN** a user runs `oictl api --url http://localhost:3000 /api/models`
+#### Scenario: Base URL flag is supplied
+- **WHEN** a user runs `oictl api --base-url http://localhost:3000 /api/models`
 - **THEN** the request target is `http://localhost:3000/api/models`
 
 #### Scenario: URL environment variable is supplied
@@ -26,7 +26,7 @@ The API command SHALL resolve the Open WebUI base URL from an explicit `--url` f
 - **THEN** the request target is `http://localhost:3000/api/models`
 
 #### Scenario: URL is missing
-- **WHEN** no `--url` flag is supplied and `OPEN_WEBUI_URL` is unset
+- **WHEN** no `--base-url` flag is supplied, `OPEN_WEBUI_URL` is unset, and no profile supplies a base URL
 - **THEN** the command exits non-zero and explains that an Open WebUI URL is required
 
 ### Requirement: API command authenticates requests by default with bearer credentials
@@ -53,15 +53,19 @@ The API command SHALL support an explicit custom API key header option for Open 
 - **THEN** the command exits non-zero and explains that the custom API key header name cannot be empty
 
 ### Requirement: API command supports scriptable request construction
-The API command SHALL support method selection, repeated request headers, and request body input suitable for shell scripts.
+The API command SHALL require exactly one `<endpoint>` positional argument and SHALL support `--method` (defaulting to `GET` and forwarding any supplied nonempty method token verbatim without trimming or case normalization), repeated `--header`, and `--data` or `--file` request body input suitable for shell scripts.
 
 #### Scenario: Method flag is supplied
 - **WHEN** a user runs `oictl api --method POST /api/v1/models/import`
-- **THEN** the outgoing request uses the `POST` method
+- **THEN** the outgoing request uses the supplied `POST` method token
 
 #### Scenario: Method flag is omitted
 - **WHEN** a user runs `oictl api /api/models`
 - **THEN** the outgoing request uses the `GET` method
+
+#### Scenario: Empty or padded method token is rejected
+- **WHEN** a user runs `oictl api --method "" /api/models` or passes a padded whitespace method token
+- **THEN** the CLI exits non-zero before sending a valid request and does not trim or rewrite the supplied method token
 
 #### Scenario: Header flag is repeated
 - **WHEN** a user runs `oictl api --header Accept:application/json --header Content-Type:application/json /api/models`
@@ -72,20 +76,25 @@ The API command SHALL support method selection, repeated request headers, and re
 - **THEN** the outgoing request body is the supplied JSON string
 
 #### Scenario: Body file is supplied
-- **WHEN** a user runs `oictl api --method POST --data-file payload.json /api/example`
+- **WHEN** a user runs `oictl api --method POST --file payload.json /api/example`
 - **THEN** the outgoing request body is read from `payload.json`
 
 ### Requirement: API command returns response content and status-oriented exits
-The API command SHALL stream successful response bodies to stdout, report failed HTTP responses on stderr, and return non-zero for transport errors and non-2xx HTTP responses.
+The API command SHALL write successful raw response bodies unchanged to stdout, report failed HTTP responses on stderr with the canonical HTTP status and sanitized JSON error body (replacing non-JSON or truncated error bodies with `<redacted non-JSON response body>`) plus sanitized response read or close failure causes, and return non-zero for transport errors and non-2xx HTTP responses.
 
 #### Scenario: API returns success with a body
 - **WHEN** Open WebUI responds with HTTP 200 and a JSON body
-- **THEN** the command writes the response body to stdout
+- **THEN** the command writes the raw response body unchanged to stdout
 - **THEN** the command exits with status 0
 
-#### Scenario: API returns an error with a body
-- **WHEN** Open WebUI responds with HTTP 401 and a response body
-- **THEN** the command writes the HTTP status and response body to stderr
+#### Scenario: API returns an error with a JSON body
+- **WHEN** Open WebUI responds with HTTP 401 and a JSON error body
+- **THEN** the command writes the canonical HTTP status and sanitized JSON error body to stderr
+- **THEN** the command exits non-zero
+
+#### Scenario: API returns a non-JSON or truncated error body
+- **WHEN** Open WebUI responds with a non-2xx status and a non-JSON or truncated response body
+- **THEN** the command writes the canonical HTTP status and `<redacted non-JSON response body>` to stderr instead of raw error text
 - **THEN** the command exits non-zero
 
 #### Scenario: Transport fails

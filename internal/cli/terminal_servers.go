@@ -14,6 +14,8 @@ import (
 const terminalServersConfigPath = "/api/v1/configs/terminal_servers"
 const terminalServerConnectionsKey = "TERMINAL_SERVER_CONNECTIONS"
 
+var errTerminalServerConnectionNotFound = errors.New("not found")
+
 type terminalServerConfig struct {
 	raw         map[string]json.RawMessage
 	connections []map[string]any
@@ -21,7 +23,7 @@ type terminalServerConfig struct {
 
 func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOptions, args []string, flags commandFlags) int {
 	if len(args) < 2 {
-		fmt.Fprintln(a.err, "usage: oictl config terminal-servers access-grants <get|diff|set> <connection-id-or-name> [--file grants.json]")
+		fmt.Fprintln(a.err, "usage: oictl config terminal-servers access-grants <get|diff|set> <connection-id> [--file grants.json]")
 		return 1
 	}
 	action, ref := args[0], args[1]
@@ -34,15 +36,19 @@ func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOpti
 	case "get":
 		cfg, err := a.fetchTerminalServerConfig(ctx, opts)
 		if err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
+			return a.failRequest(err, opts.token)
 		}
 		_, conn, err := lookupTerminalServerConnection(cfg.connections, ref)
 		if err != nil {
 			fmt.Fprintln(a.err, err)
 			return 1
 		}
-		return a.writeTerminalServerGrantOutput(opts, flags, terminalServerAccessGrants(conn))
+		grants, err := terminalServerAccessGrants(conn)
+		if err != nil {
+			fmt.Fprintln(a.err, err)
+			return 1
+		}
+		return a.writeTerminalServerGrantOutput(opts, grants)
 	case "diff":
 		desired, err := readDesiredAccessGrants(flags)
 		if err != nil {
@@ -51,16 +57,20 @@ func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOpti
 		}
 		cfg, err := a.fetchTerminalServerConfig(ctx, opts)
 		if err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
+			return a.failRequest(err, opts.token)
 		}
 		_, conn, err := lookupTerminalServerConnection(cfg.connections, ref)
 		if err != nil {
 			fmt.Fprintln(a.err, err)
 			return 1
 		}
-		added, removed := diffGrants(desired, terminalServerAccessGrants(conn))
-		return a.writeTerminalServerGrantOutput(opts, flags, map[string]any{"grants_added": added, "grants_removed": removed})
+		current, err := terminalServerAccessGrants(conn)
+		if err != nil {
+			fmt.Fprintln(a.err, err)
+			return 1
+		}
+		added, removed := diffGrants(desired, current)
+		return a.writeTerminalServerGrantOutput(opts, map[string]any{"grants_added": added, "grants_removed": removed})
 	case "set":
 		desired, err := readDesiredAccessGrants(flags)
 		if err != nil {
@@ -69,8 +79,7 @@ func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOpti
 		}
 		cfg, err := a.fetchTerminalServerConfig(ctx, opts)
 		if err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
+			return a.failRequest(err, opts.token)
 		}
 		idx, conn, err := lookupTerminalServerConnection(cfg.connections, ref)
 		if err != nil {
@@ -89,17 +98,22 @@ func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOpti
 		}
 		response, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: terminalServersConfigPath, body: bytes.NewReader(body), authRequired: true})
 		if err != nil {
-			var statusErr httpStatusError
-			if !errors.As(err, &statusErr) {
-				fmt.Fprintln(a.err, err)
-			}
+			return a.failRequest(err, opts.token)
+		}
+		decoded, err := decodeTerminalServerConfig(response)
+		if err != nil {
+			fmt.Fprintf(a.err, "decode terminal server config response: %v\n", err)
 			return 1
 		}
-		returned := desired
-		if decoded, err := decodeTerminalServerConfig(response); err == nil {
-			if _, returnedConn, err := lookupTerminalServerConnection(decoded.connections, ref); err == nil {
-				returned = terminalServerAccessGrants(returnedConn)
-			}
+		_, returnedConn, err := lookupTerminalServerConnection(decoded.connections, ref)
+		if err != nil {
+			fmt.Fprintln(a.err, err)
+			return 1
+		}
+		returned, err := terminalServerAccessGrants(returnedConn)
+		if err != nil {
+			fmt.Fprintln(a.err, err)
+			return 1
 		}
 		missing, extra := diffGrants(desired, returned)
 		result := map[string]any{"connection": ref, "access_grants": returned}
@@ -107,7 +121,7 @@ func (a *App) runTerminalServerAccessGrants(ctx context.Context, opts globalOpti
 			result["server_grants_missing"] = missing
 			result["server_grants_extra"] = extra
 		}
-		return a.writeTerminalServerGrantOutput(opts, flags, result)
+		return a.writeTerminalServerGrantOutput(opts, result)
 	default:
 		fmt.Fprintf(a.err, "unknown terminal server access-grants command %q\n", action)
 		return 1
@@ -127,18 +141,30 @@ func (a *App) fetchTerminalServerConfig(ctx context.Context, opts globalOptions)
 }
 
 func decodeTerminalServerConfig(body []byte) (*terminalServerConfig, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("terminal server config must be a JSON object")
+	}
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, err
 	}
-	var connections []map[string]any
-	if value, ok := raw[terminalServerConnectionsKey]; ok && !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-		if err := json.Unmarshal(value, &connections); err != nil {
-			return nil, fmt.Errorf("decode %s: %w", terminalServerConnectionsKey, err)
-		}
+	value, ok := raw[terminalServerConnectionsKey]
+	if !ok {
+		return nil, fmt.Errorf("missing %s", terminalServerConnectionsKey)
 	}
-	if connections == nil {
-		connections = []map[string]any{}
+	trimmedConnections := bytes.TrimSpace(value)
+	if len(trimmedConnections) == 0 || bytes.Equal(trimmedConnections, []byte("null")) {
+		return nil, fmt.Errorf("%s must be a JSON array", terminalServerConnectionsKey)
+	}
+	var connections []map[string]any
+	if err := json.Unmarshal(trimmedConnections, &connections); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", terminalServerConnectionsKey, err)
+	}
+	for _, conn := range connections {
+		if conn == nil {
+			return nil, fmt.Errorf("%s entries must be JSON objects", terminalServerConnectionsKey)
+		}
 	}
 	return &terminalServerConfig{raw: raw, connections: connections}, nil
 }
@@ -157,23 +183,21 @@ func (c *terminalServerConfig) body() ([]byte, error) {
 
 func lookupTerminalServerConnection(connections []map[string]any, ref string) (int, map[string]any, error) {
 	ref = strings.TrimSpace(ref)
-	for i, conn := range connections {
-		if stringValue(conn["id"]) == ref {
-			return i, conn, nil
-		}
+	if ref == "" {
+		return -1, nil, fmt.Errorf("terminal server connection %q %w", ref, errTerminalServerConnectionNotFound)
 	}
 	match := -1
 	for i, conn := range connections {
-		if stringValue(conn["name"]) != ref {
+		if stringValue(conn["id"]) != ref {
 			continue
 		}
 		if match != -1 {
-			return -1, nil, fmt.Errorf("terminal server connection name %q is ambiguous", ref)
+			return -1, nil, fmt.Errorf("terminal server connection id %q is ambiguous", ref)
 		}
 		match = i
 	}
 	if match == -1 {
-		return -1, nil, fmt.Errorf("terminal server connection %q not found", ref)
+		return -1, nil, fmt.Errorf("terminal server connection %q %w", ref, errTerminalServerConnectionNotFound)
 	}
 	return match, connections[match], nil
 }
@@ -184,7 +208,7 @@ func readDesiredAccessGrants(flags commandFlags) ([]accessGrant, error) {
 		return nil, err
 	}
 	if body == nil {
-		return nil, errors.New("access grant JSON is required; use --file grants.json or --data JSON")
+		return nil, errors.New("access grant JSON array is required; use --file grants.json or --data JSON")
 	}
 	data, err := io.ReadAll(body)
 	if err != nil {
@@ -194,74 +218,53 @@ func readDesiredAccessGrants(flags commandFlags) ([]accessGrant, error) {
 }
 
 func decodeDesiredAccessGrants(data []byte) ([]accessGrant, error) {
-	var grants []accessGrant
-	if err := json.Unmarshal(data, &grants); err == nil {
-		return validateAndNormalizeResolvedAccessGrants(grants)
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
+	raw, err := decodeSingleJSONValue(data)
+	if err != nil {
 		return nil, err
 	}
-	raw, ok := object["access_grants"]
-	if !ok {
-		return nil, errors.New("grant file must be a JSON array or an object with access_grants")
+	if raw == nil {
+		return nil, errors.New("desired access grants must be a JSON array, not null")
 	}
-	if err := json.Unmarshal(raw, &grants); err != nil {
-		return nil, fmt.Errorf("decode access_grants: %w", err)
+	if _, ok := raw.([]any); !ok {
+		return nil, errors.New("desired access grants must be a JSON array")
 	}
-	return validateAndNormalizeResolvedAccessGrants(grants)
+	grants, err := decodeStrictAccessGrants(raw)
+	if err != nil {
+		return nil, err
+	}
+	return validateAccessGrants(grants, false)
 }
 
-func terminalServerAccessGrants(conn map[string]any) []accessGrant {
-	config := terminalServerConfigObject(conn)
-	if config == nil {
-		return []accessGrant{}
+func terminalServerAccessGrants(conn map[string]any) ([]accessGrant, error) {
+	rawConfig, exists := conn["config"]
+	if !exists || rawConfig == nil {
+		return []accessGrant{}, nil
 	}
-	return normalizeAccessGrants(accessGrantsFromValue(config["access_grants"]))
+	config, ok := rawConfig.(map[string]any)
+	if !ok {
+		return nil, errors.New("terminal server connection config is not an object")
+	}
+	grants, err := decodeAccessGrants(config["access_grants"])
+	if err != nil {
+		return nil, fmt.Errorf("decode terminal server access_grants: %w", err)
+	}
+	return normalizeAccessGrants(grants), nil
 }
 
 func setTerminalServerAccessGrants(conn map[string]any, grants []accessGrant) error {
-	config, err := mutableTerminalServerConfigObject(conn)
-	if err != nil {
-		return err
+	config, _ := conn["config"].(map[string]any)
+	if config == nil && conn["config"] != nil {
+		return errors.New("terminal server connection config is not an object")
 	}
+	// Callers may have overlaid a manifest's config map. Never insert stored
+	// ACLs into that caller-owned map or later comparisons will drift.
+	config = copySpec(config)
 	config["access_grants"] = grants
 	conn["config"] = config
 	return nil
 }
 
-func terminalServerConfigObject(conn map[string]any) map[string]any {
-	config, _ := conn["config"].(map[string]any)
-	if config != nil {
-		return config
-	}
-	if conn["config"] == nil {
-		return nil
-	}
-	body, err := json.Marshal(conn["config"])
-	if err != nil {
-		return nil
-	}
-	if err := json.Unmarshal(body, &config); err != nil {
-		return nil
-	}
-	return config
-}
-
-func mutableTerminalServerConfigObject(conn map[string]any) (map[string]any, error) {
-	if conn["config"] == nil {
-		return map[string]any{}, nil
-	}
-	config := terminalServerConfigObject(conn)
-	if config == nil {
-		return nil, errors.New("terminal server connection config is not an object")
-	}
-	// Callers may have overlaid a manifest's config map. Never insert stored
-	// ACLs into that caller-owned map or later comparisons will drift.
-	return copySpec(config), nil
-}
-
-func (a *App) writeTerminalServerGrantOutput(opts globalOptions, flags commandFlags, value any) int {
+func (a *App) writeTerminalServerGrantOutput(opts globalOptions, value any) int {
 	var body bytes.Buffer
 	encoder := json.NewEncoder(&body)
 	encoder.SetEscapeHTML(false)
@@ -269,5 +272,5 @@ func (a *App) writeTerminalServerGrantOutput(opts globalOptions, flags commandFl
 		fmt.Fprintln(a.err, err)
 		return 1
 	}
-	return a.writeResponse(opts, requestSpec{outPath: flags.values["out"]}, body.Bytes())
+	return a.writeOutput(opts.outPath, body.Bytes())
 }

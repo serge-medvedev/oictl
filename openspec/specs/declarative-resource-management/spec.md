@@ -2,7 +2,7 @@
 Define the declarative manifest workflows used to preview, apply, and sync desired Open WebUI resource state.
 ## Requirements
 ### Requirement: Manifest documents define desired resource state
-The CLI SHALL load declarative resource manifests from one or more files or directories and SHALL validate each document before contacting Open WebUI.
+The CLI SHALL load declarative resource manifests from one or more files or directories and SHALL validate each document before contacting Open WebUI. `metadata.name` SHALL serve as target selection only (and owner ID for valve manifests) without synthesizing omitted native creation fields inside `spec`; creation SHALL require native fields explicitly inside `spec` while updates preserve omitted fields from fetched remote state and retain target binding.
 
 #### Scenario: Valid manifest is loaded
 - **WHEN** the user runs `oictl manifests diff --file resource.json`
@@ -12,8 +12,12 @@ The CLI SHALL load declarative resource manifests from one or more files or dire
 - **WHEN** a manifest omits `apiVersion`, `kind`, `metadata.name`, or `spec`
 - **THEN** the CLI exits non-zero and reports the missing manifest field without sending mutation requests
 
+#### Scenario: Creation rejects omitted native spec fields
+- **WHEN** a manifest for a resource being created omits required native `spec` fields (such as `id`, `name`, `content`, or `meta` on `Tool`/`Function`, `id`/`name`/`meta`/`params` on `Model`, `name`/`description` on `Group`/`Knowledge`, `command`/`name`/`content` on `Prompt`, `id`/`name` on `Skill`, `name` on `Channel`, or `id`/`url` on `TerminalServerConnection`)
+- **THEN** the CLI exits non-zero before creation without generating those fields from `metadata.name`
+
 ### Requirement: Manifest authoring uses JSON/YAML and simple environment placeholders
-The CLI SHALL load declarative resource manifests as JSON or YAML documents from `.json`, `.yaml`, and `.yml` files and SHALL support environment interpolation only for simple `${VAR}` placeholders whose variable name is a standard environment identifier.
+The CLI SHALL load single-document declarative resource manifests as JSON or YAML from `.json` and `.yaml` files only, SHALL enforce case-sensitive canonical field names on the envelope, `metadata`, and `access_grants` while rejecting unknown or misspelled fields, and SHALL support environment interpolation only for simple `${VAR}` placeholders whose variable name is a standard environment identifier.
 
 #### Scenario: JSON manifest is loaded
 - **WHEN** the user runs `oictl manifests diff --file resource.json` with a valid JSON manifest
@@ -23,17 +27,13 @@ The CLI SHALL load declarative resource manifests as JSON or YAML documents from
 - **WHEN** the user runs `oictl manifests diff --file resource.yaml` and the file contains a valid manifest document
 - **THEN** the CLI validates the manifest envelope and includes the declared resource in the plan
 
-#### Scenario: YML manifest file can be selected
-- **WHEN** the user runs `oictl manifests apply --dry-run --file resource.yml` and the file contains a valid manifest document
-- **THEN** the CLI validates the manifest envelope and includes the declared resource in the dry-run plan without sending mutation requests
+#### Scenario: Unsupported manifest extension is rejected
+- **WHEN** the user runs `oictl manifests diff --file resource.yml` or supplies a file with an unsupported extension
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports that only `.json` and `.yaml` manifest files are supported
 
-#### Scenario: Directory discovery includes YAML manifests
-- **WHEN** the user runs `oictl manifests diff --directory manifests/` and the directory contains `.json`, `.yaml`, and `.yml` manifest files
-- **THEN** the CLI loads all supported manifest files deterministically before validating duplicate identities and planning resources
-
-#### Scenario: JSON manifest semantics are preserved
-- **WHEN** the user runs `oictl manifests diff --file resource.json` and the file contains a valid JSON manifest document
-- **THEN** the CLI processes the manifest with the same validation, interpolation, duplicate detection, content file handling, and planning semantics as before YAML support was added
+#### Scenario: Directory discovery includes JSON and YAML manifests only
+- **WHEN** the user runs `oictl manifests diff --directory manifests/` and the directory contains `.json` and `.yaml` manifest files
+- **THEN** the CLI loads all `.json` and `.yaml` manifest files deterministically before validating duplicate identities and planning resources
 
 #### Scenario: Simple environment placeholder is rendered
 - **WHEN** a manifest string value contains `${TEAM_NAME}` and the environment contains `TEAM_NAME=sre`
@@ -42,6 +42,10 @@ The CLI SHALL load declarative resource manifests as JSON or YAML documents from
 #### Scenario: YAML environment value is rendered before planning
 - **WHEN** a YAML manifest string value contains `${OICTL_TEST_GROUP}` and the environment contains `OICTL_TEST_GROUP=sre`
 - **THEN** `oictl manifests diff --file resource.yaml` plans the resource using the rendered value `sre`
+
+#### Scenario: Missing environment value fails before remote requests
+- **WHEN** a manifest string value contains `${OICTL_MISSING_VALUE}` and that environment variable is unset
+- **THEN** the CLI exits non-zero, reports the missing environment variable and manifest source, and sends no remote mutation requests
 
 #### Scenario: Missing YAML environment value fails before remote requests
 - **WHEN** a YAML manifest string value contains `${OICTL_MISSING_VALUE}` and that environment variable is unset
@@ -82,7 +86,7 @@ The CLI SHALL resolve reference-based access grant principals for all loaded man
 - **THEN** the CLI sends the grant update request with the resolved `principal_id` value
 
 #### Scenario: Sync resolves before destructive confirmation
-- **WHEN** the user runs `oictl manifests sync --scope prompts --file manifests/` and the manifests declare access grants by principal reference
+- **WHEN** the user runs `oictl manifests sync --scope prompts --directory manifests/` and the manifests declare access grants by principal reference
 - **THEN** the CLI resolves the grant principals before printing the sync plan and before requiring destructive action confirmation
 
 #### Scenario: Resolution failure prevents mutation
@@ -90,7 +94,7 @@ The CLI SHALL resolve reference-based access grant principals for all loaded man
 - **THEN** the CLI exits non-zero before sending create, update, delete, or grant update requests
 
 ### Requirement: Diff previews remote drift without mutation
-The CLI SHALL compare desired manifest state with current Open WebUI state and SHALL report create, update, delete, access-grant, unchanged, and unsupported actions without mutating remote state.
+The CLI SHALL compare desired manifest state with current Open WebUI state. It SHALL report create, update, delete, access-grant, and unchanged actions without mutating remote state.
 
 #### Scenario: Missing remote resource is planned for creation
 - **WHEN** a manifest declares a supported resource that does not exist remotely
@@ -115,11 +119,11 @@ The CLI SHALL create or update resources declared in manifests and SHALL NOT del
 The CLI SHALL reconcile the selected remote scope to the manifest set and SHALL make destructive delete or detach actions explicit in the plan before execution.
 
 #### Scenario: Omitted resource is planned for deletion during sync
-- **WHEN** the user runs `oictl manifests sync --scope prompts --file manifests/` and a prompt in that scope is absent from the manifests
+- **WHEN** the user runs `oictl manifests sync --scope prompts --directory manifests/` and a prompt in that scope is absent from the manifests
 - **THEN** the CLI includes a delete action for that prompt in the sync plan
 
 #### Scenario: Destructive sync requires explicit approval
-- **WHEN** a sync plan contains delete or detach actions and the user has not supplied the required confirmation flag
+- **WHEN** a sync plan contains delete or detach actions and the user has not supplied `--yes`
 - **THEN** the CLI exits non-zero and prints the destructive actions that require approval
 
 ### Requirement: Dry run and JSON plan output are supported
@@ -130,7 +134,7 @@ The CLI SHALL support dry-run execution and machine-readable JSON plan output fo
 - **THEN** the CLI prints the planned actions and does not send create, update, delete, or grant update requests
 
 #### Scenario: JSON plan is requested
-- **WHEN** the user runs `oictl manifests diff --output json --file manifests/`
+- **WHEN** the user runs `oictl manifests diff --output json --directory manifests/`
 - **THEN** the CLI prints valid JSON containing the planned action list, resource identifiers, and changed field summaries
 
 ### Requirement: Unsupported manifest kinds fail clearly
@@ -164,33 +168,33 @@ The CLI SHALL support `Model`, `Skill`, `Function`, `Group`, and `Channel` manif
 - **THEN** the CLI validates the manifest and plans create, update, replace-grants, unchanged, or delete actions using the Open WebUI channel resource state
 
 ### Requirement: Sync scopes include all supported manifest kinds
-The CLI SHALL accept sync scopes for every supported manifest kind and SHALL include all supported kinds when `--scope all` is selected.
+The CLI SHALL accept canonical plural sync scopes (`knowledge`, `models`, `prompts`, `tools`, `skills`, `functions`, `groups`, `channels`) and `all`, and SHALL reject unsupported scope names.
 
 #### Scenario: Model sync scope is selected
-- **WHEN** the user runs `oictl manifests sync --scope models --file manifests/ --dry-run`
+- **WHEN** the user runs `oictl manifests sync --scope models --directory manifests/ --dry-run`
 - **THEN** the CLI reconciles remote `Model` resources against the manifest set without pruning other supported kinds
 
-#### Scenario: All sync scope includes new kinds
-- **WHEN** the user runs `oictl manifests sync --scope all --file manifests/ --dry-run`
+#### Scenario: All sync scope includes every prunable kind
+- **WHEN** the user runs `oictl manifests sync --scope all --directory manifests/ --dry-run`
 - **THEN** the CLI includes `Knowledge`, `Prompt`, `Tool`, `Model`, `Skill`, `Function`, `Group`, and `Channel` resources in the sync plan
 
-#### Scenario: Singular sync scope is accepted
-- **WHEN** the user runs `oictl manifests sync --scope channel --file manifests/ --dry-run`
-- **THEN** the CLI treats the scope as the `Channel` resource kind
+#### Scenario: Unsupported sync scope name is rejected
+- **WHEN** the user runs `oictl manifests sync --scope channel --directory manifests/ --dry-run`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports that the sync scope is unsupported
 
-### Requirement: Resource-specific manifest handlers preserve existing workflow semantics
-The CLI SHALL apply resource-specific Open WebUI endpoint shapes while preserving existing manifest diff, apply, sync, dry-run, JSON output, and duplicate identity behavior.
+### Requirement: Resource-specific manifest handlers follow consistent workflow semantics
+The CLI SHALL apply resource-specific Open WebUI endpoint shapes while following consistent manifest diff, apply, sync, dry-run, JSON output, and duplicate identity behavior.
 
-#### Scenario: Apply does not prune omitted new-kind resources
+#### Scenario: Apply does not prune omitted resources
 - **WHEN** the user runs `oictl manifests apply --file model.json` and another remote model is omitted from the manifest set
 - **THEN** the CLI leaves the omitted remote model unchanged
 
-#### Scenario: Sync plans omitted new-kind resources for deletion
-- **WHEN** the user runs `oictl manifests sync --scope skills --file manifests/ --dry-run` and a remote skill in scope is absent from the manifests
+#### Scenario: Sync plans omitted resources for deletion
+- **WHEN** the user runs `oictl manifests sync --scope skills --directory manifests/ --dry-run` and a remote skill in scope is absent from the manifests
 - **THEN** the CLI includes a delete action for that skill in the sync plan
 
-#### Scenario: Duplicate identity is rejected across new kinds
-- **WHEN** two input files declare the same `kind` and `metadata.name` for `Model`, `Skill`, `Function`, `Group`, or `Channel`
+#### Scenario: Duplicate identity is rejected across all kinds
+- **WHEN** two input files declare the same `kind` and `metadata.name` for any supported manifest kind
 - **THEN** the CLI exits non-zero before contacting Open WebUI and reports the duplicate manifest identity
 
 ### Requirement: Model manifests define desired model state
@@ -246,11 +250,11 @@ The CLI SHALL treat absent and `null` values for optional model `spec.meta` fiel
 - **THEN** `oictl manifests diff --file model.json` reports an update for `meta`
 
 ### Requirement: Terminal server connection manifests are supported as config-backed resources
-The CLI SHALL accept `TerminalServerConnection` manifests that describe desired config-backed terminal server connection state and optional access grants for manifest diff and apply workflows.
+The CLI SHALL accept `TerminalServerConnection` manifests that describe desired config-backed terminal server connection state and optional access grants for manifest diff and apply workflows. `metadata.name` SHALL select the connection by exact connection `id` only, and creation SHALL require `spec.id` matching `metadata.name` and a non-empty `spec.url`.
 
 #### Scenario: Terminal server connection manifest is diffed
 - **WHEN** the user runs `oictl manifests diff --file terminal-server.json` and the manifest declares `kind: TerminalServerConnection`
-- **THEN** the CLI resolves the connection from `TERMINAL_SERVER_CONNECTIONS` by `metadata.name`, compares declared `spec` fields and optional `access_grants`, and reports update or grant replacement actions without mutating Open WebUI
+- **THEN** the CLI resolves the connection from `TERMINAL_SERVER_CONNECTIONS` by exact connection `id` matching `metadata.name`, compares declared `spec` fields and optional `access_grants`, and reports update or grant replacement actions without mutating Open WebUI
 
 #### Scenario: Terminal server connection manifest is applied
 - **WHEN** the user runs `oictl manifests apply --file terminal-server.json` and the manifest declares `kind: TerminalServerConnection`
@@ -261,22 +265,11 @@ The CLI SHALL accept `TerminalServerConnection` manifests that describe desired 
 - **THEN** the CLI compares and applies declared connection spec fields without changing the connection's existing `config.access_grants`
 
 ### Requirement: Terminal server connection manifests are excluded from destructive sync pruning
-The CLI SHALL NOT delete or detach terminal server connections merely because they are omitted from a manifest sync set in this change.
+The CLI SHALL NOT delete or detach terminal server connections merely because they are omitted from a manifest sync set.
 
 #### Scenario: Terminal server connection is omitted during sync
 - **WHEN** the user runs `oictl manifests sync` with manifests that do not declare an existing terminal server connection
 - **THEN** the CLI leaves the omitted terminal server connection unchanged
-
-### Requirement: Manifest string values render environment variables
-The CLI SHALL render `${VAR}` placeholders in manifest string values from the process environment before manifest validation, planning, or mutation requests.
-
-#### Scenario: Environment value is rendered before planning
-- **WHEN** a manifest string value contains `${OICTL_TEST_GROUP}` and the environment contains `OICTL_TEST_GROUP=sre`
-- **THEN** `oictl manifests diff` plans the resource using the rendered value `sre`
-
-#### Scenario: Missing environment value fails before remote requests
-- **WHEN** a manifest string value contains `${OICTL_MISSING_VALUE}` and that environment variable is unset
-- **THEN** the CLI exits non-zero, reports the missing environment variable and manifest source, and sends no remote mutation requests
 
 ### Requirement: Manifest content files populate content fields
 The CLI SHALL support `spec.content_file` for manifest resources that use `spec.content`, reading the referenced file and using its contents as the desired `spec.content` value before diff, apply, or sync planning.
@@ -309,7 +302,7 @@ The CLI SHALL document and preserve field-managed active-state reconciliation fo
 - **THEN** `oictl manifests diff` and `oictl manifests apply` do not plan or send an active-state change solely because the remote resource has a different active state
 
 ### Requirement: Global valve manifests define desired valve state
-The CLI SHALL accept `ToolValve` and `FunctionValve` manifest documents in `oictl.openwebui/v1` manifests and SHALL treat `metadata.name` as the owning Open WebUI tool or function ID whose global valve values are managed by `spec`.
+The CLI SHALL accept `ToolValve` and `FunctionValve` manifest documents in `oictl.openwebui/v1` manifests and SHALL require `metadata.name` to be the canonical lowercase owning Open WebUI tool or function ID whose global valve values are managed by `spec`. `Tool` and `Function` manifests SHALL likewise require canonical lowercase IDs.
 
 #### Scenario: Valid tool valve manifest is loaded
 - **WHEN** a manifest declares `kind: ToolValve`, `metadata.name: weather_tool`, and `spec` containing valve fields
@@ -350,15 +343,15 @@ The CLI SHALL include `ToolValve` and `FunctionValve` resources in `oictl manife
 The CLI SHALL NOT delete, reset, or detach global valve state merely because a `ToolValve` or `FunctionValve` manifest is omitted from a manifest sync set.
 
 #### Scenario: Tool valve is omitted during sync all
-- **WHEN** the user runs `oictl manifests sync --scope all --file manifests/ --dry-run` and a remote tool has global valve values but no manifest declares `ToolValve` for that tool
+- **WHEN** the user runs `oictl manifests sync --scope all --directory manifests/ --dry-run` and a remote tool has global valve values but no manifest declares `ToolValve` for that tool
 - **THEN** the CLI leaves the omitted global tool valve values unchanged
 
 #### Scenario: Valve-specific sync scope is rejected
-- **WHEN** the user runs `oictl manifests sync --scope tool-valves --file manifests/`
+- **WHEN** the user runs `oictl manifests sync --scope tool-valves --directory manifests/`
 - **THEN** the CLI exits non-zero and reports that the sync scope is unsupported
 
 ### Requirement: Per-user valve desired state is unsupported
-The CLI SHALL NOT accept declarative manifest kinds for user-scoped tool or function valve values in this change.
+The CLI SHALL NOT accept declarative manifest kinds for user-scoped tool or function valve values.
 
 #### Scenario: User valve manifest kind is rejected
 - **WHEN** a manifest declares `kind: ToolUserValve` or `kind: FunctionUserValve`

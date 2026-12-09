@@ -45,7 +45,11 @@ The SCIM command family SHALL support listing, retrieving, creating, replacing, 
 
 #### Scenario: User lists SCIM users
 - **WHEN** a user runs `oictl scim users list --start-index 1 --count 50`
-- **THEN** the CLI sends SCIM pagination parameters and returns the SCIM ListResponse body
+- **THEN** the CLI sends the native SCIM query parameters `startIndex=1` and `count=50` and returns the SCIM ListResponse body
+
+#### Scenario: Unsupported camelCase pagination flag is rejected
+- **WHEN** a user runs `oictl scim users list --startIndex 1`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports `--startIndex` as an unknown option
 
 #### Scenario: User creates a SCIM user
 - **WHEN** a user runs `oictl scim users create --file user.json`
@@ -64,7 +68,7 @@ The SCIM command family SHALL support listing, retrieving, creating, replacing, 
 
 #### Scenario: User lists SCIM groups
 - **WHEN** a user runs `oictl scim groups list --start-index 1 --count 50`
-- **THEN** the CLI sends SCIM pagination parameters and returns the SCIM ListResponse body
+- **THEN** the CLI sends the native SCIM query parameters `startIndex=1` and `count=50` and returns the SCIM ListResponse body
 
 #### Scenario: User creates a SCIM group
 - **WHEN** a user runs `oictl scim groups create --file group.json`

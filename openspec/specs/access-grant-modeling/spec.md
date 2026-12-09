@@ -26,10 +26,10 @@ The CLI SHALL support an `access_grants` manifest field using Open WebUI grant e
 
 #### Scenario: Explicit principal ref is declared
 - **WHEN** a manifest for a grant-capable kind includes an access grant with `principal_type: group`, `principal_ref: group:SRE`, and `permission: read`
-- **THEN** the CLI resolves the ref within the declared principal type before comparing or applying grants
+- **THEN** the CLI validates the exact lowercase prefix matches `principal_type` and resolves the ref within that principal type before comparing or applying grants
 
 #### Scenario: Unsupported grant kind is declared
-- **WHEN** a `Function` or `Group` manifest includes `access_grants`
+- **WHEN** a `Function`, `FunctionValve`, `Group`, or `ToolValve` manifest includes `access_grants`
 - **THEN** the CLI exits non-zero before mutation and reports that access grants are unsupported for that manifest kind
 
 ### Requirement: Grant principal references resolve before reconciliation
@@ -78,7 +78,7 @@ The CLI SHALL reject access grants whose principal type or permission is not sup
 - **THEN** the CLI exits non-zero and reports that only `read` and `write` permissions are supported
 
 ### Requirement: Public and private access are represented consistently
-The CLI SHALL represent public access as a `user` grant with `principal_id: "*"` and SHALL represent private owner-only access as an empty access grant list.
+The CLI SHALL represent public access as a `user` grant with `principal_id: "*"` and SHALL represent private owner-only access as an explicit empty `access_grants` array. Omitting `access_grants` SHALL leave existing remote grants unmanaged, and `access_grants: null` SHALL be rejected.
 
 #### Scenario: Public read grant is declared
 - **WHEN** a manifest includes `principal_type: user`, `principal_id: "*"`, and `permission: read`
@@ -87,6 +87,10 @@ The CLI SHALL represent public access as a `user` grant with `principal_id: "*"`
 #### Scenario: Private access is declared
 - **WHEN** a manifest includes `access_grants: []`
 - **THEN** the CLI plans to remove non-owner grants for that resource where the resource supports grant replacement
+
+#### Scenario: Non-array access grants are rejected
+- **WHEN** a manifest declares `access_grants: null`
+- **THEN** the CLI exits non-zero before mutation and reports that `access_grants` must be an array
 
 ### Requirement: Grant comparison ignores server-generated grant metadata
 The CLI SHALL compare desired and current access grants by principal type, principal id, and permission, and SHALL ignore server-generated grant identifiers and timestamps.
@@ -119,7 +123,7 @@ The CLI SHALL apply access grant changes through the supported resource's Open W
 - **THEN** the CLI reports the server-side difference in the command output
 
 ### Requirement: Grant-capable manifest kinds are explicit
-The CLI SHALL reconcile `access_grants` for `Knowledge`, `Prompt`, `Tool`, `Model`, `Skill`, and `Channel` manifests and SHALL reject `access_grants` for manifest kinds without grant support.
+The CLI SHALL reconcile `access_grants` for `Knowledge`, `Prompt`, `Tool`, `Model`, `Skill`, `Channel`, and `TerminalServerConnection` manifests and SHALL reject `access_grants` for manifest kinds without grant support.
 
 #### Scenario: Model grants are reconciled
 - **WHEN** a `Model` manifest includes `access_grants` and the remote model has different grants

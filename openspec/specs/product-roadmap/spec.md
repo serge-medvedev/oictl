@@ -43,9 +43,9 @@ Stage 3 Operations Intelligence SHALL focus on operating and integrating Open We
 - **WHEN** a Stage 3 proposal extends an existing Stage 1 or Stage 2 command family
 - **THEN** it preserves the established command taxonomy unless the proposal explicitly modifies the taxonomy specification
 
-### Requirement: Roadmap changes remain specification-only until implemented separately
-The roadmap SHALL NOT require runtime CLI behavior changes until a later implementation proposal adds commands, handlers, API clients, or tests for a specific stage.
+### Requirement: Roadmap documents planning scope without adding runtime behavior
+The roadmap SHALL describe stage scope only and SHALL NOT require runtime CLI behavior beyond implemented capability specifications.
 
-#### Scenario: Roadmap change is applied
-- **WHEN** this roadmap change is accepted
-- **THEN** the repository contains roadmap and taxonomy specifications without requiring changes to the executable CLI behavior
+#### Scenario: Contributor checks roadmap scope
+- **WHEN** a contributor evaluates a capability against the roadmap specification
+- **THEN** the roadmap classifies stage scope without introducing separate runtime CLI commands

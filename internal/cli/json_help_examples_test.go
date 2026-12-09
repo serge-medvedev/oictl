@@ -12,24 +12,30 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// Executes examples extracted from the built CLI's published help, not copies of
-// help constants. Fixtures assert the independent source-derived wire contracts.
-// This is local CLI acceptance, not live Open WebUI/deployment acceptance.
+// Run published JSON examples through the CLI against local HTTP fixtures.
 func TestJSONHelpPublishedExamplesRealCLI(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "oictl")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", bin, "./cmd/oictl")
 	build.Dir = "../.."
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	env := []string{"HOME=" + dir, "XDG_CONFIG_HOME=" + filepath.Join(dir, "config")}
+	env := []string{
+		"HOME=" + dir,
+		"XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
+		"APPDATA=" + filepath.Join(dir, "appdata"),
+	}
 	run := func(t *testing.T, args ...string) string {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -44,21 +50,57 @@ func TestJSONHelpPublishedExamplesRealCLI(t *testing.T) {
 		}
 		return out.String()
 	}
+	// Extract published help examples in-process (cached per key) to avoid
+	// redundant help-only subprocesses while keeping every command execution and
+	// the offline stdin/out help check running through the compiled CLI binary.
+	helpCache := map[string][]string{}
+	examplesFor := func(key string) []string {
+		t.Helper()
+		if cached, ok := helpCache[key]; ok {
+			return cached
+		}
+		app, out, errOut := newTestApp(t, nil)
+		if code := app.Run(context.Background(), append(strings.Fields(key), "--help")); code != 0 {
+			t.Fatalf("%s --help: code=%d stderr=%s", key, code, errOut.String())
+		}
+		text := out.String()
+		_, section, ok := strings.Cut(text, "Examples:\n")
+		if !ok {
+			t.Fatalf("%s: missing examples", key)
+		}
+		if strings.Contains(text, "\nSource:") {
+			t.Fatalf("%s: published help contains an internal reference footer", key)
+		}
+		block, _, _ := strings.Cut(section, "\nOptions:\n")
+		var lines []string
+		for _, line := range strings.Split(strings.TrimSpace(block), "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				lines = append(lines, trimmed)
+			}
+		}
+		helpCache[key] = lines
+		return lines
+	}
 	example := func(key string, idx int) string {
 		t.Helper()
-		out := run(t, append(strings.Fields(key), "--help")...)
-		_, section, ok := strings.Cut(out, "Examples:\n")
-		if !ok {
-			t.Fatal("missing examples")
-		}
-		if strings.Contains(out, "\nSource:") {
-			t.Fatal("published help contains a source-provenance footer")
-		}
-		lines := strings.Split(strings.TrimSpace(section), "\n")
+		lines := examplesFor(key)
 		if idx >= len(lines) {
-			t.Fatal("missing example")
+			t.Fatalf("%s: missing example index %d (have %d)", key, idx, len(lines))
 		}
-		return strings.TrimSpace(lines[idx])
+		return lines[idx]
+	}
+	manifestExample := func(kind string) string {
+		t.Helper()
+		for _, raw := range examplesFor("manifests apply") {
+			var doc struct {
+				Kind string `json:"kind"`
+			}
+			if err := json.Unmarshal([]byte(raw), &doc); err == nil && doc.Kind == kind {
+				return raw
+			}
+		}
+		t.Fatalf("manifests apply help missing %s example", kind)
+		return ""
 	}
 	cases := []struct {
 		key                string
@@ -149,7 +191,7 @@ func TestJSONHelpPublishedExamplesRealCLI(t *testing.T) {
 				assertJSONHelpEqual(t, payload, string(body))
 				io.WriteString(w, `{}`)
 			}))
-			args := append([]string{"--base-url", server.URL, "--token", "example-token"}, tc.args...)
+			args := append([]string{"--base-url", server.URL, "--token", "example-token", "--output", "json"}, tc.args...)
 			run(t, append(args, "--data", payload)...)
 			server.Close()
 		}
@@ -194,7 +236,7 @@ func TestJSONHelpPublishedExamplesRealCLI(t *testing.T) {
 		}
 	})
 	t.Run("manifest apply", func(t *testing.T) {
-		payload := example("manifests apply", 5)
+		payload := manifestExample("Model")
 		path := filepath.Join(dir, "model.json")
 		os.WriteFile(path, []byte(payload), 0600)
 		var mu sync.Mutex
@@ -207,12 +249,6 @@ func TestJSONHelpPublishedExamplesRealCLI(t *testing.T) {
 			requests = append(requests, r.Method+" "+r.URL.Path)
 			w.Header().Set("Content-Type", "application/json")
 			switch r.Method + " " + r.URL.Path {
-			case "GET /api/v1/models/list":
-				if created {
-					fmt.Fprintf(w, `{"items":[%s],"total":1}`, state)
-				} else {
-					io.WriteString(w, `{"items":[],"total":0}`)
-				}
 			case "GET /api/v1/models/all":
 				if created {
 					fmt.Fprintf(w, `[%s]`, state)

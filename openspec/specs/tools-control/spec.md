@@ -1,14 +1,14 @@
 # tools-control Specification
 
 ## Purpose
-TBD - created by archiving change expand-tools-control. Update Purpose after archive.
+Define imperative Open WebUI tool commands, manifest-compatible tool exports, and nested tool valve entry points.
 ## Requirements
 ### Requirement: Tools command family is exposed
 The CLI SHALL provide an `oictl tools` resource family for imperative Open WebUI tool operations and SHALL list the supported subcommands in help output.
 
 #### Scenario: Tools help lists supported operations
 - **WHEN** the user runs `oictl tools --help`
-- **THEN** the help output lists `list`, `get`, `create`, `update`, `delete`, `export`, `load-url`, and `access-update`
+- **THEN** the help output lists `list`, `get`, `create`, `update`, `delete`, `export`, `load-url`, `access-update`, and `valves`
 
 #### Scenario: Unknown tools command is rejected
 - **WHEN** the user runs `oictl tools unknown`
@@ -82,7 +82,7 @@ The CLI SHALL provide a load-url command that asks Open WebUI to fetch tool sour
 - **THEN** the CLI exits non-zero before sending a request and reports that a JSON payload is required
 
 ### Requirement: Tools can be exported
-The CLI SHALL provide a tools export command that retrieves tool records from Open WebUI and supports raw server output and manifest-compatible output.
+The CLI SHALL provide a tools export command that retrieves the native server tool array from Open WebUI and supports raw server output and manifest-compatible output using `--manifest` and `--directory`.
 
 #### Scenario: Tools are exported as raw server records
 - **WHEN** the user runs `oictl tools export --out tools.json`

@@ -1,12 +1,12 @@
-# Connection settings and profiles
+# Connection configuration and profiles
 
-[Project overview and quick start](../README.md) · [Workflow examples](workflows.md) · [API behavior and compatibility](api-compatibility.md)
+[Project overview and quick start](../README.md) | [Workflow examples](workflows.md) | [Manifest guide](manifests.md) | [API behavior](api.md)
 
-## Connection settings
+## Connection configuration
 
-`oictl` connects to Open WebUI with an API key or a session JWT. Open WebUI can restrict API key access by account and endpoint. See the [Open WebUI API key guide](https://docs.openwebui.com/features/authentication-access/api-keys).
+`oictl` connects to Open WebUI with an API key or a session JWT. Open WebUI can restrict API key access by account and endpoint. Read the [Open WebUI API key guide](https://docs.openwebui.com/features/authentication-access/api-keys) for server details.
 
-Set the URL and API key in your shell. Then list the models your account can access:
+Set the URL and API key in your shell. Then list the models that your account can access:
 
 ```sh
 export OPEN_WEBUI_URL='https://openwebui.example.com'
@@ -14,26 +14,25 @@ export OPEN_WEBUI_API_KEY='YOUR_API_KEY'
 oictl models list
 ```
 
-Replace the example values with your URL and API key. Keep API keys out of shared scripts and shell history.
+Replace the example values with your URL and API key. Do not put API keys in shared scripts or shell history. Other users or logs can read them.
 
-The base URL is resolved in this order:
+`oictl` resolves the base URL in this order:
 
-1. `--base-url` (alias `--url`).
+1. `--base-url`.
 2. `OPEN_WEBUI_URL`.
-3. `OPEN_WEBUI_BASE_URL`.
-4. The selected profile's `base_url`.
+3. The `base_url` field in the selected profile.
 
-The bearer token is resolved in this order:
+`oictl` resolves the bearer token in this order:
 
 1. `--token`.
 2. `OPEN_WEBUI_API_KEY`.
-3. The selected profile's `token`.
+3. The `token` field in the selected profile.
 
-There is no built-in instance URL or credential. Flags override environment values, which override profile values.
+`oictl` has no built-in instance URL or credential. Flags override environment values. Environment values override profile values.
 
 ## Named profiles
 
-Use profiles for repeated access to one or more instances. With the connection variables above set:
+A profile is a saved local connection configuration. Use profiles for repeated access to one or more instances. With the connection variables above set, create and inspect a profile:
 
 ```sh
 oictl profiles set example --base-url "$OPEN_WEBUI_URL" --token "$OPEN_WEBUI_API_KEY"
@@ -41,13 +40,19 @@ oictl --profile example models list
 oictl profiles get example
 ```
 
-Profiles are selected by `--profile`, then `OICTL_PROFILE`, then `default`. A saved default profile is used automatically. Environment connection values still override profile values, including when a profile is explicitly selected. Unset `OPEN_WEBUI_URL`, `OPEN_WEBUI_BASE_URL`, and `OPEN_WEBUI_API_KEY` if you want the selected profile to supply the connection.
+`oictl` selects a profile in this order:
 
-Profiles are stored under `oictl/profiles/<name>.json` in the operating system's user configuration directory. On Linux this is normally `${XDG_CONFIG_HOME:-$HOME/.config}`. Profile files contain credentials in plaintext and are restricted to mode `0600`, including existing files before writing. Profile display redacts bearer and SCIM tokens.
+1. `--profile`.
+2. `OICTL_PROFILE`.
+3. `default`.
 
-### Login and logout
+`oictl` uses a saved `default` profile automatically. Environment variables still override profile values even when you pass `--profile`. If you want the selected profile to supply the connection, unset `OPEN_WEBUI_URL` and `OPEN_WEBUI_API_KEY`.
 
-Use `oictl auth me` with a session JWT. If you use an API key, Open WebUI can return `403` with the message `A human session is required.`
+`oictl` stores each profile at `oictl/profiles/<name>.json` inside the user configuration directory of your operating system. On Linux, that directory is `${XDG_CONFIG_HOME:-$HOME/.config}`. Profile files store credentials in plaintext. `oictl` sets mode `0600` on new and existing profile files before writing. `oictl profiles get` redacts bearer and SCIM tokens.
+
+## Login and logout
+
+Run `oictl auth me` with a session JWT. If you use an API key, Open WebUI can return `403` with the message `A human session is required.`
 
 If your deployment supports email and password sign-in, save your credentials in a protected `login.json` file:
 
@@ -58,7 +63,7 @@ If your deployment supports email and password sign-in, save your credentials in
 }
 ```
 
-Protect the file before adding real credentials. Login output includes the returned session token; direct it to a protected file rather than shared terminal logs:
+Restrict file permissions before you add real credentials. `auth login` outputs the returned session token. Write that response to a protected file instead of shared terminal logs:
 
 ```sh
 chmod 600 login.json
@@ -66,64 +71,67 @@ oictl --profile example --base-url "$OPEN_WEBUI_URL" auth login --file login.jso
 oictl --profile example auth me
 ```
 
-`--save` persists the returned token; explicitly selecting `--profile` also enables persistence. Login persistence uses the same profile-selection order described above. An exported `OPEN_WEBUI_API_KEY` still overrides the newly saved token.
+`--save` stores the returned token in the selected profile. Passing `--profile` also stores the returned token. Login persistence uses the profile selection order described above. An exported `OPEN_WEBUI_API_KEY` still overrides the newly saved token.
+
+Sign out from the server and clear the saved profile token:
 
 ```sh
 oictl --profile example auth logout
 ```
 
-After remote logout succeeds, `logout` removes the selected profile's saved bearer token. It does not clear shell environment variables.
+After remote logout succeeds, `auth logout` removes the saved bearer token from the selected profile. It does not clear shell environment variables.
 
 ## Request input and offline help
 
-Action help works without selectors, input files, connection configuration, or a server:
+Action help works offline without selectors, input files, connection configuration, or a server. Pass `--help` at any command level:
 
 ```sh
 oictl users create --help
-oictl channels messages update -h
+oictl channels messages update --help
 oictl tools valves user update --help
 oictl files upload --help
 oictl manifests apply --help
 ```
 
-JSON action help distinguishes CLI input from server defaults, replacement behavior, and resource-defined fields. A deployment can expose different fields.
+JSON action help lists accepted fields, defaults, replacement rules, and resource-defined keys. Your deployment can expose different fields.
 
-For request-body actions, choose one source:
+For request-body actions, supply one body source:
 
 - `--data JSON`: literal JSON text.
 - `--file PATH`: a body file.
-- `--data-file PATH`: an alias for a body file.
 
-Either body-file option reads stdin when the path is `-`. Manifest inputs are different: `manifests --file -` names a literal file, not stdin. See the [manifest guide](manifests.md) for file/directory envelopes and authoring rules.
+Pass `--file -` to read standard input for API request bodies. Manifest commands differ because `manifests --file -` names a literal file, not standard input. Read the [manifest guide](manifests.md) for manifest file rules.
 
-Flags are validated for the selected action before requests. Boolean flags accept Go boolean spellings: `true`/`false`, `TRUE`/`FALSE`, `True`/`False`, `t`/`f`, `T`/`F`, and `1`/`0`. Invalid values fail locally.
-
-`--dry-run` is supported for manifest apply/sync and extension-backed bulk UI settings patches. Other actions reject it; it is not a universal preview flag.
+`oictl` rejects unsupported flags for the selected action before it sends any HTTP request. Boolean flags and scalar boolean query flags accept `true` or `false` only, and invalid values fail locally. `--dry-run` works only on `manifests apply` and `manifests sync`. Other actions reject `--dry-run`.
 
 ## Output and sensitive data
 
-Output defaults vary by command: for example, channels, tools, skills, and manifest plans default to table output. Use `--output json` explicitly for structured results in scripts. Exports retain their documented formats, such as NDJSON for own chats. Select table output for interactive inspection, or save an export to a file:
+Default output formats depend on the command. For example, channels, tools, skills, and manifest plans default to table output. `--output` accepts `json` or `table` only. Pass `--output json` in scripts for structured output. Exports keep their native server formats, such as NDJSON for own chats.
+
+Select table output for terminal inspection, or save an export to a file:
 
 ```sh
 oictl models list --output table
 oictl models export --out models.json
 ```
 
-JSON preserves complete server responses and may contain secrets. Export files can also contain personal data, source code, or sensitive configuration. Profile and export destinations are restricted to mode `0600` before writing, including existing files. Protect these files and exclude them from version control.
+JSON output preserves complete server responses and can contain secrets. Export files can contain personal data, source code, or sensitive configuration. `oictl` sets mode `0600` on profile and export files before writing. Keep these files out of version control.
 
-Webhook table output redacts channel webhook tokens, constructed incoming webhook URLs, and event destination URLs. This protection does not apply to complete JSON responses. See [webhook examples](workflows.md#channels-and-webhooks) for explicit URL export.
+Webhook table output redacts channel webhook tokens, constructed incoming webhook URLs, and event destination URLs. Complete JSON responses do not redact those values. Read [webhook examples](workflows.md#channels-and-webhooks) for explicit URL export.
 
-Output and persistence failures cause nonzero exit status. A false model-deletion result also causes a nonzero exit.
+Non-2xx HTTP diagnostics print the canonical HTTP status and sanitized JSON error bodies. If an error body is non-JSON or truncated, `oictl` replaces it with `<redacted non-JSON response body>` to prevent credential leaks. `oictl` also sanitizes response read and close failure messages. Successful raw response bytes remain unchanged.
+
+Output write failures and profile persistence failures return a nonzero exit status. A `false` result from `models delete` also returns a nonzero exit status.
 
 ## Request timeouts
 
-Ordinary requests have a 30-second deadline, including response reads. Override it with a positive duration:
+Standard requests have a 30-second deadline that includes reading the response body. Override that deadline with a positive Go duration string:
 
 ```sh
 oictl --timeout 2m models list
 ```
 
-Explicit provider `--stream` requests have no default overall deadline. Use `--timeout` to bound a stream:
+Provider requests with `--stream` have no default overall deadline. Pass `--timeout` to bound a streaming request:
 
 ```sh
 oictl --timeout 2m providers openai request --method POST /chat/completions --file request.json --stream
@@ -131,7 +139,7 @@ oictl --timeout 2m providers openai request --method POST /chat/completions --fi
 
 ## SCIM credentials
 
-SCIM provisioning uses a dedicated token supplied by `--scim-token`, `OPEN_WEBUI_SCIM_TOKEN`, or the selected profile's `scim_token`. It never falls back to the normal Open WebUI bearer token. Native `users` and `groups` commands use the normal token instead.
+SCIM provisioning uses a dedicated token. `oictl` resolves the SCIM token from `--scim-token`, then `OPEN_WEBUI_SCIM_TOKEN`, then the `scim_token` field in the selected profile. SCIM commands never fall back to the normal Open WebUI bearer token. Native `users` and `groups` commands use the normal bearer token.
 
 ```sh
 export OPEN_WEBUI_SCIM_TOKEN='YOUR_SCIM_TOKEN'

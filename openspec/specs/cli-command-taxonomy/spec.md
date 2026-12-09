@@ -13,7 +13,7 @@ Future resource operations SHALL use the form `oictl <resource> <verb>` unless t
 - **THEN** the command remains grouped under the `knowledge` resource family
 
 ### Requirement: Reserved global/session commands remain top-level
-The taxonomy SHALL reserve top-level command space for CLI/session concerns and accepted foundation workflow families, including `help`, `version`, `completion`, `profiles`, `api`, `auth`, and `manifests`.
+The taxonomy SHALL reserve top-level command space for CLI/session concerns and accepted foundation workflow families, including `profiles`, `api`, `auth`, and `manifests`. Help and version inspection SHALL use top-level flags `--help` and `--version` rather than top-level commands.
 
 #### Scenario: Session command is proposed
 - **WHEN** a future proposal adds authentication setup for the active Open WebUI instance
@@ -24,7 +24,7 @@ The taxonomy SHALL reserve top-level command space for CLI/session concerns and 
 - **THEN** the proposal selects a different resource family name or explicitly modifies this taxonomy specification
 
 ### Requirement: Resource families align with Open WebUI domain nouns
-The taxonomy SHALL prefer Open WebUI domain nouns for resource families, including implemented families such as `models`, `config`, `files`, `knowledge`, `chats`, `analytics`, `automations`, `scim`, `providers`, `tools`, and `functions`, and future families such as `users`, `groups`, `prompts`, `pipelines`, `channels`, and `terminals`.
+The taxonomy SHALL prefer Open WebUI domain nouns for resource families, including implemented families such as `models`, `config`, `files`, `knowledge`, `chats`, `analytics`, `automations`, `scim`, `providers`, `tools`, `functions`, `tasks`, `users`, `groups`, `channels`, `skills`, and `webhooks`, and future families such as `prompts`, `pipelines`, and `terminals`.
 
 #### Scenario: Existing Open WebUI domain is exposed
 - **WHEN** a future proposal exposes operations for Open WebUI prompts
@@ -61,16 +61,16 @@ The taxonomy SHALL use common verbs consistently: `list` enumerates resources, `
 - **WHEN** a future proposal adds a bulk operation that creates or updates declared resources without pruning omitted remote resources
 - **THEN** the command uses `apply` and exposes a non-mutating `diff` or dry-run mode where practical
 
-### Requirement: Naming remains shell-friendly and stable
-Command names, resource names, verbs, flags, and stage labels SHALL use lowercase ASCII words with hyphens for multi-word terms, and SHALL avoid aliases as primary documented names.
+### Requirement: Naming remains shell-friendly and canonical
+Command names, resource names, verbs, flags, and stage labels SHALL use one canonical lowercase ASCII name with hyphens for multi-word terms.
 
 #### Scenario: Multi-word command concept is proposed
 - **WHEN** a future proposal adds a command concept such as API keys or health gates
 - **THEN** the documented command or flag name uses lowercase hyphenated spelling such as `api-keys` or `health-gates`
 
-#### Scenario: Alias is proposed
-- **WHEN** a future proposal adds a shorthand alias for a command
-- **THEN** the full stable command name remains the primary documented command
+#### Scenario: Each command and flag has one canonical name
+- **WHEN** a command or flag is defined in the CLI
+- **THEN** it exposes one canonical name without duplicate spelling variants
 
 ### Requirement: Stage alignment is documented for command families
 Each future proposal that adds command families SHALL identify the roadmap stage that owns the family or workflow.
@@ -81,7 +81,7 @@ Each future proposal that adds command families SHALL identify the roadmap stage
 
 #### Scenario: Implemented command families are classified
 - **WHEN** a contributor reviews implemented command families
-- **THEN** `api`, `auth`, `profiles`, `models`, `config`, `files`, and `knowledge` align with Stage 1, `manifests` aligns with Stage 2, and `chats`, `analytics`, `automations`, `scim`, `providers`, `tools`, and `functions` align with Stage 3
+- **THEN** `api`, `auth`, `profiles`, `models`, `config`, `files`, and `knowledge` align with Stage 1, `manifests` aligns with Stage 2, and `chats`, `analytics`, `automations`, `scim`, `providers`, `tools`, `functions`, `tasks`, `users`, `groups`, `channels`, `skills`, and `webhooks` align with Stage 3
 
 #### Scenario: Command family spans stages
 - **WHEN** a future proposal extends an existing command family with a later-stage workflow

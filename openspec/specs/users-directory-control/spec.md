@@ -1,7 +1,7 @@
 # users-directory-control Specification
 
 ## Purpose
-TBD - created by archiving change add-users-directory-and-bulk-settings. Update Purpose after archive.
+Define commands for listing, searching, inspecting, and managing Open WebUI user directory records, memberships, and OAuth sessions.
 ## Requirements
 ### Requirement: Admin user directory listing
 The CLI SHALL provide a command to enumerate Open WebUI users with server-supported pagination and ordering filters.
@@ -32,9 +32,9 @@ The CLI SHALL provide a command to search Open WebUI users with server-supported
 The CLI SHALL document user directory commands under the `users` command family.
 
 #### Scenario: Users help includes directory commands
-- **WHEN** the user runs `oictl users help`
+- **WHEN** the user runs `oictl users --help`
 - **THEN** the help output includes `users list` and `users search`
-- **THEN** the help output describes supported query, pagination, and ordering flags
+- **THEN** the help output describes supported `--query`, pagination, and ordering flags
 
 ### Requirement: Native users can be retrieved
 The CLI SHALL retrieve one native Open WebUI user using normal Open WebUI authentication and an escaped user ID path segment.
@@ -80,11 +80,11 @@ The CLI SHALL update one native Open WebUI user from pass-through JSON using nor
 The CLI SHALL delete one native Open WebUI user using normal Open WebUI authentication and an escaped user ID path segment, and MUST require explicit confirmation before contacting Open WebUI.
 
 #### Scenario: Delete without confirmation is rejected
-- **WHEN** an administrator runs `oictl users delete <user-id>` without `--yes` or `--confirm`
-- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that destructive operations require confirmation
+- **WHEN** an administrator runs `oictl users delete <user-id>` without `--yes`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that destructive operations require `--yes`
 
 #### Scenario: Confirmed delete is sent
-- **WHEN** an administrator runs `oictl users delete <user-id> --yes` or `--confirm`
+- **WHEN** an administrator runs `oictl users delete <user-id> --yes`
 - **THEN** the CLI sends authenticated `DELETE /api/v1/users/{escaped-user-id}`
 - **THEN** the CLI writes the complete successful server JSON through the existing users output pipeline
 
@@ -110,7 +110,7 @@ The CLI SHALL document native user CRUD alongside the existing directory and nes
 #### Scenario: Users help lists all command groups
 - **WHEN** a user runs `oictl users --help`
 - **THEN** help lists `get`, `create`, `update`, and `delete` with JSON input and deletion confirmation syntax
-- **THEN** help continues to list `list`, `search`, `settings get`, `settings update`, `ui-settings patch`, and `ui-settings bulk-patch`
+- **THEN** help continues to list `list`, `search`, `settings get`, and `settings update`
 
 #### Scenario: Native and SCIM users remain distinct
 - **WHEN** a user compares native users help and `oictl scim users`

@@ -1,7 +1,7 @@
 # skills-control Specification
 
 ## Purpose
-TBD - created by archiving change add-skills-control. Update Purpose after archive.
+Define commands for listing, inspecting, mutating, toggling, and exporting Open WebUI Skill records as JSON packages or single-Skill Markdown exports.
 ## Requirements
 ### Requirement: Skills command family
 The CLI SHALL expose `oictl skills` as the command family for Open WebUI Skill resources.
@@ -29,7 +29,7 @@ The CLI SHALL provide a command to inspect one Skill by Skill identifier.
 - **THEN** the CLI requests that Skill from Open WebUI and prints the response including access metadata returned by the server
 
 ### Requirement: Skill lifecycle mutation
-The CLI SHALL provide commands to create, update, toggle, and delete Skills through Open WebUI.
+The CLI SHALL provide commands to create, update, toggle, and delete Skills through Open WebUI using JSON payloads via `--data` or `--file` for create and update.
 
 #### Scenario: Skill is created from JSON
 - **WHEN** the user runs `oictl skills create --file skill.json`
@@ -74,24 +74,16 @@ The CLI SHALL provide a command to export Skills returned by Open WebUI.
 - **THEN** the CLI requests the package export endpoint with that Skill's ID and prints the JSON package, including root and supporting file bytes
 - **AND** package export does not include ACL grants, owner, history, or `version_id`; detail/access inspection is separate
 
-### Requirement: Markdown Skill manifest support
-The CLI SHALL support a bounded Markdown Skill manifest format for human-authored Skill create, update, and single-Skill export workflows. Markdown carries only root `SKILL.md` content and the supported frontmatter fields; it is not a package backup and cannot preserve supporting files or complex metadata/grants.
-
-#### Scenario: Skill is created from Markdown manifest
-- **WHEN** the user runs `oictl skills create --manifest skill.md`
-- **THEN** the CLI converts supported frontmatter and Markdown content into the native JSON Skill payload and submits it to Open WebUI
-
-#### Scenario: Skill is updated from Markdown manifest
-- **WHEN** the user runs `oictl skills update <skill-id> --manifest skill.md`
-- **THEN** the CLI converts the manifest into a JSON Skill payload for the specified Skill and submits it to Open WebUI
+### Requirement: Markdown Skill manifest export
+The CLI SHALL support a bounded Markdown Skill export format for single-Skill export workflows (`skills export <skill-id> --format manifest --out skill.md`). Markdown carries only root `SKILL.md` content and supported frontmatter fields; it is not a package backup and does not preserve supporting files or complex metadata/grants. Skill create and update commands SHALL accept JSON via `--data` or `--file` only.
 
 #### Scenario: Skill is exported as Markdown manifest
 - **WHEN** the user runs `oictl skills export <skill-id> --format manifest --out skill.md`
 - **THEN** the CLI writes a Markdown file with supported frontmatter metadata and the Skill content body
 
-#### Scenario: Complex Skill fields require JSON
-- **WHEN** a user needs to set complex fields not supported by the bounded Markdown manifest format
-- **THEN** the CLI requires the user to use JSON payload input rather than accepting an ambiguous manifest conversion
+#### Scenario: Skill create requires JSON input
+- **WHEN** the user runs `oictl skills create` or `oictl skills update <skill-id>` without `--data` or `--file`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that a JSON Skill payload is required
 
 ### Requirement: Skills authorization and server validation
 The CLI SHALL rely on Open WebUI for Skill authorization, workspace permission, import/export permission, sharing policy, public-sharing policy, and content validation decisions.

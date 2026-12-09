@@ -1,135 +1,92 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-// R06 and R24: unsupported flags must fail before even a discovery request.
-func TestUnsupportedCommandFlagsMakeNoRequests(t *testing.T) {
-	cases := []struct{ command, flag string }{
-		{"users delete u --yes", "--dry-run"},
-		{"users delete u --yes", "--dry-run=false"},
-		{"users delete u --yes", "--page 2"},
-		{"users delete u --yes", "--typo value"},
-		{"models delete m", "--dry-run"},
-		{"models delete-all", "--dry-run"},
-		{"models sync --data {}", "--dry-run"},
-		{"functions sync --yes --data []", "--dry-run"},
-		{"functions delete f --yes", "--dry-run"},
-		{"tools delete t", "--dry-run"},
-		{"skills delete s --yes", "--dry-run"},
-		{"files delete f", "--dry-run"},
-		{"files delete-all", "--dry-run"},
-		{"knowledge delete k", "--dry-run"},
-		{"channels delete c --yes", "--dry-run"},
-		{"channels messages delete c m --yes", "--dry-run"},
-		{"chats delete c --yes", "--dry-run"},
-		{"groups delete g --yes", "--dry-run"},
-		{"groups users list g", "--page 2"},
-		{"groups users add g u", "--user-id other"},
-		{"automations delete a --yes", "--dry-run"},
-		{"scim users delete u --yes --scim-token fixture", "--dry-run"},
-		{"webhooks channels delete c w --yes", "--dry-run"},
-		{"webhooks events delete w --yes", "--dry-run"},
-		{"config import --data {}", "--dry-run"},
-		{"tasks skills attach s", "--dry-run"},
-		{"auth logout", "--dry-run"},
-		{"api DELETE /resource", "--dry-run"},
-		{"providers openai request /models --method DELETE", "--dry-run"},
-		{"channels list", "--page 2"},
-		{"channels list", "--query nonexistent"},
-		{"channels list", "--q nonexistent"},
-		{"channels list", "--order-by name"},
-		{"channels list", "--direction desc"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.command+"/"+tc.flag, func(t *testing.T) {
-			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests++
-				_, _ = io.WriteString(w, `true`)
-			}))
-			defer server.Close()
-			var out, errOut bytes.Buffer
-			app := New(&out, &errOut, "test")
-			app.getenv = func(string) string { return "" }
-			app.userConfigDir = func() (string, error) { return t.TempDir(), nil }
-			args := append([]string{"--base-url", server.URL, "--token", "fixture"}, strings.Fields(tc.command+" "+tc.flag)...)
-			code := app.Run(context.Background(), args)
-			flagName := strings.Split(strings.Fields(tc.flag)[0], "=")[0]
-			if code == 0 || requests != 0 || !strings.Contains(errOut.String(), flagName) {
-				t.Fatalf("code=%d requests=%d stderr=%q; expected local rejection of %s", code, requests, errOut.String(), flagName)
+func TestLocalScalarOptionValuesAreOpaque(t *testing.T) {
+	for _, value := range []string{"--profile", "--base-url", "--token", "--output", "--timeout", "--out", "--help", "--version", "--token=other", "--base-url=https://other.example.test"} {
+		t.Run(value, func(t *testing.T) {
+			for _, command := range [][]string{{"users", "list", "--query"}, {"api", "/capture", "--method", "POST", "--data"}} {
+				app, _ := coreTestApp(t, `[]`)
+				calls := 0
+				app.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if r.URL.Host != "example.invalid" || r.Header.Get("Authorization") != "Bearer synthetic" {
+						t.Errorf("target/auth changed: %s %q", r.URL, r.Header.Get("Authorization"))
+					}
+					if command[0] == "api" {
+						body, _ := io.ReadAll(r.Body)
+						if string(body) != value || r.URL.Path != "/capture" {
+							t.Errorf("body/path = %q %s", body, r.URL.Path)
+						}
+					} else if r.URL.Query().Get("query") != value {
+						t.Errorf("query = %q", r.URL.Query().Get("query"))
+					}
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`))}, nil
+				})
+				if code := app.Run(context.Background(), append(append([]string{}, command...), value)); code != 0 || calls != 1 {
+					t.Fatalf("code=%d calls=%d", code, calls)
+				}
 			}
 		})
 	}
 }
 
-func TestUnimplementedFlagAliasesAreRejected(t *testing.T) {
-	for _, command := range []string{
-		"manifests diff --file missing.json --scope models",
-		"users ui-settings bulk-patch u --data {} --q alice --allow-ui-settings-extension",
-		"knowledge files pending k --page 2",
+func TestInvocationOwnsGlobalAndLocalOptions(t *testing.T) {
+	inv, err := parseInvocation([]string{"--profile", "example", "tools", "export", "tool-a", "--manifest", "--token", "chosen", "--directory", "out"})
+	if err != nil || inv.global.profile != "example" || inv.global.token != "chosen" || !inv.flags.bools["manifest"] || inv.flags.values["directory"] != "out" || !reflect.DeepEqual(inv.args, []string{"tools", "export", "tool-a"}) {
+		t.Fatalf("inv=%+v err=%v", inv, err)
+	}
+	inv, err = parseInvocation([]string{"users", "--query", "--help", "list", "--base-url", "https://webui.example.test"})
+	if err != nil || inv.help || inv.flags.values["query"] != "--help" || !reflect.DeepEqual(inv.args, []string{"users", "list"}) {
+		t.Fatalf("inv=%+v err=%v", inv, err)
+	}
+}
+
+func TestRemovedOptionSpellingsMakeNoRequests(t *testing.T) {
+	for _, args := range [][]string{
+		{"--url", "https://webui.example.test", "api", "/capture"},
+		{"api", "/capture", "--data-file", "unused"},
+		{"manifests", "diff", "--dir", "unused"},
+		{"models", "sync", "--confirm", "--data", `{"models":[]}`},
+		{"users", "list", "--q", "example"},
+		{"scim", "users", "list", "--scim-token", "synthetic", "--startIndex", "1"},
+		{"help"}, {"version"}, {"-h"}, {"-v"},
+		{"providers", "openai", "config", "set", "--data", `{}`},
+		{"skills", "create", "--manifest", "unused"},
+		{"knowledge", "sync", "custom-action", "knowledge-a"},
 	} {
-		if err := validateCommandFlags(strings.Fields(command)); err == nil {
-			t.Errorf("accepted unimplemented flag in %q", command)
+		t.Run(strings.Join(args, "/"), func(t *testing.T) {
+			app, calls := coreTestApp(t, `true`)
+			if code := app.Run(context.Background(), args); code == 0 || *calls != 0 {
+				t.Fatalf("accepted removed syntax: code=%d requests=%d", code, *calls)
+			}
+		})
+	}
+}
+
+func TestBooleanOptionsUseExactValues(t *testing.T) {
+	for _, value := range []string{"true", "false", "TRUE", "False", "0", "1", "typo", ""} {
+		inv, err := parseInvocation([]string{"tools", "export", "--manifest=" + value})
+		if value != "true" && value != "false" {
+			if err == nil {
+				t.Fatalf("accepted noncanonical boolean %q", value)
+			}
+		} else if err != nil || inv.flags.bools["manifest"] != (value == "true") {
+			t.Fatalf("value=%q flags=%v err=%v", value, inv.flags.bools, err)
 		}
 	}
 }
 
-func TestModelEmptySyncConfirmationAlias(t *testing.T) {
-	var requests int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		_, _ = io.WriteString(w, `[]`)
-	}))
-	defer server.Close()
-	var out, errOut bytes.Buffer
-	app := New(&out, &errOut, "test")
-	app.getenv = func(string) string { return "" }
-	app.userConfigDir = func() (string, error) { return t.TempDir(), nil }
-	code := app.Run(context.Background(), []string{"--base-url", server.URL, "--token", "fixture", "models", "sync", "--data", `[]`, "--confirm"})
-	if code != 0 || requests != 1 {
-		t.Fatalf("code=%d requests=%d stderr=%q", code, requests, errOut.String())
-	}
-}
-
-func TestSupportedCommandFlags(t *testing.T) {
-	commands := []string{
-		"api POST /resource --header X-Test:yes --data {}",
-		"auth login --file credentials.json --save",
-		"models list --query ops --view-option owned --tag ops --page 2 --order-by name --direction asc",
-		"models sync --data [] --yes",
-		"files list --page 2 --content false",
-		"knowledge files list k --page 2 --query ops",
-		"manifests apply --file manifest.json --dry-run",
-		"manifests sync --dir manifests --scope all --dry-run --confirm",
-		"channels members list c --page 2 --query ops",
-		"channels messages thread c m --skip 10 --limit 20",
-		"channels reactions add c m --name smile",
-		"webhooks channels ensure c --name hook --verify-url --expected-url-env HOOK_URL",
-		"webhooks channels url c w --show-url",
-		"users ui-settings bulk-patch --all --data {} --dry-run --allow-ui-settings-extension",
-		"functions export --include-valves",
-		"functions valves user update f --data {}",
-		"skills create --manifest skill.md",
-		"skills export s --format manifest",
-		"tools export --manifest --directory manifests",
-		"chats export --all-users",
-		"chats tags delete c --tag ops",
-		"scim groups list --scim-token fixture --startIndex 2 --count 30 --filter ops",
-		"providers openai request /chat/completions --method POST --data {} --stream",
-	}
-	for _, command := range commands {
-		t.Run(command, func(t *testing.T) {
-			if err := validateCommandFlags(strings.Fields(command)); err != nil {
-				t.Fatal(err)
-			}
-		})
+func TestRequestBodySourceConflict(t *testing.T) {
+	app, calls := coreTestApp(t, `true`)
+	if code := app.Run(context.Background(), []string{"api", "/capture", "--method", "POST", "--data", `{}`, "--file", "unused"}); code == 0 || *calls != 0 {
+		t.Fatalf("conflicting body sources: code=%d requests=%d", code, *calls)
 	}
 }

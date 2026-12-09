@@ -1,14 +1,14 @@
 # functions-control Specification
 
 ## Purpose
-TBD - created by archiving change add-functions-and-filters-control. Update Purpose after archive.
+Define commands for managing Open WebUI function and filter records and nested function valve entry points.
 ## Requirements
 ### Requirement: CLI exposes function commands
 The CLI SHALL expose `oictl functions` as the command family for Open WebUI function records, including filter records represented by server-derived function type `filter`.
 
 #### Scenario: Help lists function commands
 - **WHEN** a user runs `oictl functions --help`
-- **THEN** the help output lists list, get, create, update, delete, export, load-url, sync, toggle, and toggle-global operations
+- **THEN** the help output lists list, get, create, update, delete, export, load-url, sync, toggle, toggle-global, and valves operations
 
 #### Scenario: Help explains filter handling
 - **WHEN** a user reads `oictl functions` help output
@@ -19,7 +19,7 @@ The CLI SHALL provide commands to list function records and retrieve a single fu
 
 #### Scenario: User lists functions
 - **WHEN** a user runs `oictl functions list`
-- **THEN** the CLI requests the Open WebUI function list endpoint and renders returned function identifiers, names, types, active state, global state, and timestamps
+- **THEN** the CLI requests the Open WebUI function list endpoint and renders returned function identifiers, names, types, `is_active`, `is_global`, and timestamps from the native response fields
 
 #### Scenario: User lists filters
 - **WHEN** a user runs `oictl functions list --type filter`
@@ -68,12 +68,16 @@ The CLI SHALL provide Open WebUI-backed export, load-url, and sync commands for 
 - **THEN** the CLI asks Open WebUI to fetch the URL and renders the returned function name and source content
 
 #### Scenario: Functions are synchronized
-- **WHEN** an admin runs `oictl functions sync --file functions.json --yes`
-- **THEN** the CLI submits the function list to Open WebUI sync and prints the reconciled function records returned by the server
+- **WHEN** an admin runs `oictl functions sync --file functions.json --yes` where `functions.json` is a native `{"functions":[...]}` JSON object
+- **THEN** the CLI submits the JSON object to Open WebUI sync and prints the reconciled function records returned by the server
+
+#### Scenario: Non-object function sync payload is rejected
+- **WHEN** an admin supplies a JSON array instead of a `{"functions":[...]}` object to `oictl functions sync --yes`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that a `functions` array inside a JSON object is required
 
 #### Scenario: Function sync lacks confirmation
-- **WHEN** an admin runs `oictl functions sync --file functions.json` in a non-interactive context without confirmation
-- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that sync can remove remote functions omitted from the input
+- **WHEN** an admin runs `oictl functions sync --file functions.json` in a non-interactive context without `--yes`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that sync requires `--yes` and can remove remote functions omitted from the input
 
 ### Requirement: Function commands toggle active and global state
 The CLI SHALL provide commands to toggle a function's active state and global state using Open WebUI server operations.
