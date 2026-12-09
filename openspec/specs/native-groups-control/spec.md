@@ -1,7 +1,7 @@
 # native-groups-control Specification
 
 ## Purpose
-TBD - created by archiving change add-native-groups-control. Update Purpose after archive.
+Define commands for managing native Open WebUI groups and group user memberships separately from SCIM groups.
 ## Requirements
 ### Requirement: CLI exposes native groups commands
 The CLI SHALL expose `oictl groups` as the command family for native Open WebUI group operations, distinct from SCIM group provisioning commands.
@@ -60,35 +60,31 @@ The native groups command family SHALL support creating and updating native Open
 The native groups command family SHALL support deleting native Open WebUI groups and SHALL require explicit confirmation before contacting Open WebUI for deletion.
 
 #### Scenario: Delete without confirmation is rejected
-- **WHEN** a user runs `oictl groups delete group-a` without `--yes` or `--confirm`
-- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that destructive operations require confirmation
+- **WHEN** a user runs `oictl groups delete group-a` without `--yes`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that destructive operations require `--yes`
 
 #### Scenario: Delete with confirmation is sent
 - **WHEN** a user runs `oictl groups delete group-a --yes`
 - **THEN** the CLI sends `DELETE /api/v1/groups/id/group-a/delete` and treats a successful Open WebUI response as success
 
 ### Requirement: Native group memberships can be managed
-The native groups command family SHALL support listing native group members and adding or removing users from native groups.
+The native groups command family SHALL support listing native group members and adding or removing users from native groups using JSON payloads supplied via `--data` or `--file`.
 
 #### Scenario: User lists native group members
 - **WHEN** a user runs `oictl groups users list group-a --output json`
 - **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users` and writes the native user info list response as JSON
 
-#### Scenario: User adds one native group member
-- **WHEN** a user runs `oictl groups users add group-a user-1`
-- **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users/add` with JSON body `{"user_ids":["user-1"]}`
-
-#### Scenario: User adds multiple native group members
-- **WHEN** a user runs `oictl groups users add group-a user-1 user-2`
-- **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users/add` with both user ids in the `user_ids` list
+#### Scenario: User adds native group members
+- **WHEN** a user runs `oictl groups users add group-a --data '{"user_ids":["user-1","user-2"]}'`
+- **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users/add` with the supplied JSON payload
 
 #### Scenario: User removes native group members
-- **WHEN** a user runs `oictl groups users remove group-a user-1 user-2`
-- **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users/remove` with both user ids in the `user_ids` list
+- **WHEN** a user runs `oictl groups users remove group-a --data '{"user_ids":["user-1","user-2"]}'`
+- **THEN** the CLI sends `POST /api/v1/groups/id/group-a/users/remove` with the supplied JSON payload
 
-#### Scenario: Membership mutation requires users
-- **WHEN** a user runs `oictl groups users add group-a` without any user ids or payload
-- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that at least one user id is required
+#### Scenario: Membership mutation requires a JSON payload
+- **WHEN** a user runs `oictl groups users add group-a` or `oictl groups users remove group-a` without `--data` or `--file`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that a user membership payload is required
 
 ### Requirement: Native group errors preserve server details
 Native group commands SHALL surface Open WebUI HTTP status and response details without leaking configured bearer tokens.

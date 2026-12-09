@@ -1,7 +1,7 @@
 # valves-control Specification
 
 ## Purpose
-TBD - created by archiving change add-valves-control. Update Purpose after archive.
+Define imperative and declarative commands for inspecting and updating Open WebUI tool and function valves.
 ## Requirements
 ### Requirement: CLI exposes nested valve commands for tools and functions
 The CLI SHALL expose valve operations beneath the owning Open WebUI resource families using `oictl tools valves` and `oictl functions valves`.

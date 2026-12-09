@@ -1,7 +1,7 @@
 # webhooks-control Specification
 
 ## Purpose
-TBD - created by archiving change add-webhooks-control. Update Purpose after archive.
+Define commands for managing Open WebUI channel incoming webhooks and global event webhooks with secret-safe output controls.
 ## Requirements
 ### Requirement: CLI exposes webhook control commands
 The CLI SHALL expose `oictl webhooks` as the command family for Open WebUI webhook management operations.
@@ -11,19 +11,20 @@ The CLI SHALL expose `oictl webhooks` as the command family for Open WebUI webho
 - **THEN** the help output lists channel incoming webhook and global event webhook subcommands that are implemented in this capability
 
 ### Requirement: Channel webhook commands manage incoming webhooks
-The webhook command family SHALL support listing, creating, retrieving, updating, and deleting incoming webhooks for a selected Open WebUI channel.
+The webhook command family SHALL support listing, creating, retrieving, updating, and deleting incoming webhooks for a selected Open WebUI channel using canonical JSON payloads via `--data` or `--file` for create and update, and canonical `id` and `token` response fields.
 
 #### Scenario: Channel manager lists webhooks
 - **WHEN** a channel manager runs `oictl webhooks channels list <channel-id>`
 - **THEN** the CLI requests the channel webhook list from Open WebUI and renders the returned webhook metadata without printing full webhook tokens or full webhook URLs in default output
+- **AND** table mode fails closed on non-JSON responses
 
 #### Scenario: Channel manager creates a webhook
-- **WHEN** a channel manager runs `oictl webhooks channels create <channel-id> --name ci-bot`
-- **THEN** the CLI sends the channel webhook create request to Open WebUI and returns the created webhook metadata with secret-bearing values redacted in default output
+- **WHEN** a channel manager runs `oictl webhooks channels create <channel-id> --data '{"name":"ci-bot"}'`
+- **THEN** the CLI sends the JSON create request to Open WebUI and returns the created webhook metadata with secret-bearing values redacted in default output
 
 #### Scenario: Channel manager updates a webhook
-- **WHEN** a channel manager runs `oictl webhooks channels update <channel-id> <webhook-id> --name deploy-bot`
-- **THEN** the CLI sends the channel webhook update request to Open WebUI and returns the updated webhook metadata
+- **WHEN** a channel manager runs `oictl webhooks channels update <channel-id> <webhook-id> --data '{"name":"deploy-bot"}'`
+- **THEN** the CLI sends the JSON replacement payload directly to Open WebUI and returns the updated webhook metadata
 
 #### Scenario: Channel manager deletes a webhook with confirmation
 - **WHEN** a channel manager runs `oictl webhooks channels delete <channel-id> <webhook-id> --yes`
@@ -53,15 +54,23 @@ Channel webhook commands SHALL treat generated webhook tokens and constructed in
 - **THEN** the CLI exits non-zero and prints the server authorization response without printing local credentials, webhook tokens, or full webhook URLs
 
 ### Requirement: Channel webhook commands ensure named incoming webhooks
-The webhook command family SHALL support ensuring an incoming webhook for a selected Open WebUI channel by webhook name.
+The webhook command family SHALL support ensuring an incoming webhook for a selected Open WebUI channel using `--name` strictly as the exact lookup selector and requiring a JSON creation payload via `--data` or `--file` when no matching webhook exists. Invalid UTF-8 webhook names SHALL be rejected before contacting Open WebUI.
 
 #### Scenario: Existing named webhook is reused
 - **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot`
-- **THEN** the CLI lists the channel's incoming webhooks, finds the single webhook whose `name` equals `ci-bot`, skips creation, and returns that webhook metadata with secret-bearing values redacted in default output
+- **THEN** the CLI lists the channel's incoming webhooks, finds the single webhook whose `name` equals `ci-bot`, skips reading creation input and skips creation, and returns that webhook metadata with secret-bearing values redacted in default output
 
 #### Scenario: Missing named webhook is created
-- **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot --profile-image-url https://images.example/bot.png` and no existing channel webhook named `ci-bot` is found
-- **THEN** the CLI creates a channel incoming webhook with the supplied fields and returns the created webhook metadata with secret-bearing values redacted in default output
+- **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot --data '{"name":"ci-bot","profile_image_url":"https://images.example/bot.png"}'` and no existing channel webhook named `ci-bot` is found
+- **THEN** the CLI verifies that the JSON payload `name` matches `--name`, creates the channel incoming webhook from the supplied JSON payload, and returns the created webhook metadata with secret-bearing values redacted in default output
+
+#### Scenario: Missing named webhook with mismatched payload name fails
+- **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot --data '{"name":"other-bot"}'` and no existing channel webhook named `ci-bot` is found
+- **THEN** the CLI exits non-zero before creating the webhook and reports that the payload `name` must match `--name`
+
+#### Scenario: Missing named webhook without JSON payload fails
+- **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot` without `--data` or `--file` and no existing channel webhook named `ci-bot` is found
+- **THEN** the CLI exits non-zero and explains that a JSON payload is required to create the missing webhook
 
 #### Scenario: Duplicate named webhooks fail safely
 - **WHEN** a channel manager runs `oictl webhooks channels ensure <channel-id> --name ci-bot` and more than one existing channel webhook has the name `ci-bot`

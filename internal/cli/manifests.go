@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -35,50 +36,35 @@ type accessGrant struct {
 	Permission     string `json:"permission" yaml:"permission"`
 }
 
+func (g accessGrant) withPrincipalID(id string) accessGrant {
+	return accessGrant{PrincipalType: g.PrincipalType, PrincipalID: id, Permission: g.Permission}
+}
+
 type principalUser struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
-	Name  string `json:"name"`
+	ID    string
+	Email string
+	Name  string
 }
 
 type principalGroup struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID   string
+	Name string
 }
 
 type principalResolver struct {
 	app        *App
 	opts       globalOptions
-	userCache  map[string][]principalUser
+	userCache  []principalUser
 	groupCache []principalGroup
-	groupsRead bool
 }
 
 type manifestDocument struct {
-	Source          string           `json:"-" yaml:"-"`
-	APIVersion      string           `json:"apiVersion" yaml:"apiVersion"`
-	Kind            string           `json:"kind" yaml:"kind"`
-	Metadata        manifestMetadata `json:"metadata" yaml:"metadata"`
-	Spec            map[string]any   `json:"spec" yaml:"spec"`
-	AccessGrants    []accessGrant    `json:"access_grants,omitempty" yaml:"access_grants,omitempty"`
-	HasAccessGrants bool             `json:"-" yaml:"-"`
-	raw             map[string]json.RawMessage
-}
-
-func (m *manifestDocument) UnmarshalJSON(data []byte) error {
-	type alias manifestDocument
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	*m = manifestDocument(decoded)
-	m.raw = raw
-	_, m.HasAccessGrants = raw["access_grants"]
-	return nil
+	Source       string           `json:"-" yaml:"-"`
+	APIVersion   string           `json:"apiVersion" yaml:"apiVersion"`
+	Kind         string           `json:"kind" yaml:"kind"`
+	Metadata     manifestMetadata `json:"metadata" yaml:"metadata"`
+	Spec         map[string]any   `json:"spec" yaml:"spec"`
+	AccessGrants []accessGrant    `json:"access_grants,omitempty" yaml:"access_grants,omitempty"`
 }
 
 type manifestOptions struct {
@@ -91,7 +77,6 @@ type manifestOptions struct {
 }
 
 type resourceState struct {
-	Kind         string
 	Name         string
 	ID           string
 	Spec         map[string]any
@@ -99,14 +84,19 @@ type resourceState struct {
 }
 
 type resourceHandler interface {
-	Kind() string
-	SupportsAccessGrants() bool
-	List(context.Context, *App, globalOptions) ([]resourceState, error)
 	Lookup(context.Context, *App, globalOptions, manifestDocument) (*resourceState, error)
-	Fetch(context.Context, *App, globalOptions, string) (*resourceState, error)
 	Create(context.Context, *App, globalOptions, manifestDocument) (*resourceState, error)
 	Update(context.Context, *App, globalOptions, resourceState, manifestDocument) (*resourceState, error)
+}
+
+type syncResourceHandler interface {
+	resourceHandler
+	List(context.Context, *App, globalOptions) ([]resourceState, error)
 	Delete(context.Context, *App, globalOptions, resourceState) error
+}
+
+type grantResourceHandler interface {
+	resourceHandler
 	UpdateAccessGrants(context.Context, *App, globalOptions, resourceState, []accessGrant) (*resourceState, error)
 }
 
@@ -117,9 +107,14 @@ type endpointHandler struct {
 	createPath     string
 	updatePath     string
 	deletePath     string
-	accessPath     string
+	fetchOnLookup  bool
 	identityFields []string
 	managedFields  []string
+}
+
+type accessEndpointHandler struct {
+	endpointHandler
+	accessPath string
 }
 
 type modelHandler struct{}
@@ -127,13 +122,8 @@ type channelHandler struct{ endpointHandler }
 type functionHandler struct{ endpointHandler }
 type terminalServerConnectionHandler struct{}
 type valveHandler struct {
-	kind     string
 	resource string
 }
-
-func (h endpointHandler) Kind() string { return h.kind }
-
-func (h endpointHandler) SupportsAccessGrants() bool { return h.accessPath != "" }
 
 func (h endpointHandler) List(ctx context.Context, a *App, opts globalOptions) ([]resourceState, error) {
 	objects, err := a.listAllResources(ctx, opts, h.listPath)
@@ -142,7 +132,11 @@ func (h endpointHandler) List(ctx context.Context, a *App, opts globalOptions) (
 	}
 	states := make([]resourceState, 0, len(objects))
 	for _, object := range objects {
-		states = append(states, h.stateFromObject(object))
+		state, err := h.stateFromObject(object)
+		if err != nil {
+			return nil, err
+		}
+		states = append(states, state)
 	}
 	return states, nil
 }
@@ -154,50 +148,60 @@ func (h endpointHandler) Lookup(ctx context.Context, a *App, opts globalOptions,
 	}
 	lookupIDs := []string{desired.Metadata.Name}
 	if h.kind == "Tool" || h.kind == "Function" {
-		lookupIDs = append(lookupIDs, strings.ToLower(desired.Metadata.Name), strings.ToLower(stringValue(desired.Spec["id"])))
+		lookupIDs = append(lookupIDs, stringValue(desired.Spec["id"]))
 	}
+	var found *resourceState
+IDLoop:
 	for _, lookupID := range lookupIDs {
 		if lookupID == "" {
 			continue
 		}
+		for i := range states {
+			if states[i].ID == lookupID {
+				found = &states[i]
+				break IDLoop
+			}
+		}
+	}
+	if found == nil {
+		var matches []resourceState
 		for _, state := range states {
-			if state.ID == lookupID {
-				if h.kind == "Tool" || h.kind == "Skill" {
-					return h.Fetch(ctx, a, opts, state.ID)
+			var match bool
+			switch h.kind {
+			case "Group":
+				match = groupStateMatches(state, desired)
+			case "Channel":
+				name := strings.ToLower(stringValue(state.Spec["name"]))
+				match = name == strings.ToLower(desired.Metadata.Name) || name == strings.ToLower(stringValue(desired.Spec["name"]))
+			default:
+				match = state.Name == desired.Metadata.Name
+			}
+			for _, field := range h.identityFields {
+				if match {
+					break
 				}
-				return &state, nil
+				if stringValue(state.Spec[field]) == desired.Metadata.Name {
+					match = true
+				}
+			}
+			if match {
+				matches = append(matches, state)
 			}
 		}
-	}
-	var matches []resourceState
-	for _, state := range states {
-		match := state.Name == desired.Metadata.Name
-		if h.kind == "Group" {
-			match = groupStateMatches(state, desired)
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("manifest %s %s/%s identity is ambiguous", desired.Source, h.kind, desired.Metadata.Name)
 		}
-		if h.kind == "Channel" {
-			name := strings.ToLower(stringValue(state.Spec["name"]))
-			match = name == strings.ToLower(desired.Metadata.Name) || name == strings.ToLower(stringValue(desired.Spec["name"]))
-		}
-		for _, field := range h.identityFields {
-			if stringValue(state.Spec[field]) == desired.Metadata.Name {
-				match = true
-			}
-		}
-		if match {
-			matches = append(matches, state)
+		if len(matches) == 1 {
+			found = &matches[0]
 		}
 	}
-	if len(matches) > 1 {
-		return nil, fmt.Errorf("manifest %s %s/%s identity is ambiguous", desired.Source, h.kind, desired.Metadata.Name)
+	if found == nil {
+		return nil, nil
 	}
-	if len(matches) == 1 {
-		if h.kind == "Tool" || h.kind == "Skill" {
-			return h.Fetch(ctx, a, opts, matches[0].ID)
-		}
-		return &matches[0], nil
+	if h.fetchOnLookup {
+		return h.Fetch(ctx, a, opts, found.ID)
 	}
-	return nil, nil
+	return found, nil
 }
 
 func (h endpointHandler) Fetch(ctx context.Context, a *App, opts globalOptions, id string) (*resourceState, error) {
@@ -213,91 +217,99 @@ func (h endpointHandler) Create(ctx context.Context, a *App, opts globalOptions,
 	if err != nil {
 		return nil, err
 	}
-	if h.kind == "Group" {
-		delete(payload, "id")
-	}
-	ensureIdentityFields(payload, desired.Metadata.Name, h.identityFields)
-	if desired.HasAccessGrants {
+	if desired.AccessGrants != nil {
 		payload["access_grants"] = desired.AccessGrants
 	}
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: h.createPath, body: jsonBody(payload), authRequired: true})
-	if err != nil {
-		return nil, err
-	}
-	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
+	return h.postAndFetch(ctx, a, opts, h.createPath, payload)
 }
 
 func (h endpointHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
+	return h.update(ctx, a, opts, current, desired, false)
+}
+
+func (h endpointHandler) update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument, stripAccessGrants bool) (*resourceState, error) {
 	payload, err := h.manifestPayload(desired, &current)
 	if err != nil {
 		return nil, err
 	}
-	if h.kind == "Skill" {
-		if _, managed := desired.Spec["is_active"]; !managed {
-			payload["is_active"] = current.Spec["is_active"]
-		}
+	if stripAccessGrants {
+		delete(payload, "access_grants")
 	}
-	if h.kind == "Group" {
-		delete(payload, "id")
-	}
-	ensureIdentityFields(payload, desired.Metadata.Name, h.identityFields)
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf(h.updatePath, url.PathEscape(current.ID)), body: jsonBody(payload), authRequired: true})
+	return h.postAndFetch(ctx, a, opts, fmt.Sprintf(h.updatePath, url.PathEscape(current.ID)), payload)
+}
+
+func (h endpointHandler) postAndFetch(ctx context.Context, a *App, opts globalOptions, path string, payload map[string]any) (*resourceState, error) {
+	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: path, body: jsonBody(payload), authRequired: true})
 	if err != nil {
 		return nil, err
 	}
 	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
+	if err != nil {
+		return nil, err
+	}
+	if state.ID == "" {
+		return nil, fmt.Errorf("decode %s response: missing id", h.kind)
 	}
 	return h.Fetch(ctx, a, opts, state.ID)
 }
 
 func (h endpointHandler) manifestPayload(desired manifestDocument, current *resourceState) (map[string]any, error) {
 	payload := map[string]any{}
-	if current != nil && (h.kind == "Tool" || h.kind == "Function" || h.kind == "Prompt" || h.kind == "Skill" || h.kind == "Group" || h.kind == "Knowledge") {
+	if current != nil {
 		payload = copySpec(current.Spec)
 	}
 	for key, value := range desired.Spec {
 		payload[key] = value
 	}
-	// Dedicated ACL actions own grants; resubmitting can re-filter permissions.
-	if current != nil && h.SupportsAccessGrants() {
-		delete(payload, "access_grants")
-	}
-	if h.kind == "Tool" || h.kind == "Function" {
-		if _, ok := payload["id"]; !ok {
-			payload["id"] = desired.Metadata.Name
-		}
-		payload["id"] = strings.ToLower(stringValue(payload["id"]))
-		if _, ok := payload["meta"]; !ok {
-			payload["meta"] = map[string]any{}
+	if current != nil && h.kind == "Skill" {
+		if _, managed := desired.Spec["is_active"]; !managed {
+			payload["is_active"] = current.Spec["is_active"]
 		}
 	}
-	if h.kind == "Tool" || h.kind == "Function" || h.kind == "Prompt" {
-		if _, ok := payload["name"]; !ok {
-			payload["name"] = desired.Metadata.Name
-		}
-		if h.kind == "Prompt" {
-			if _, ok := payload["command"]; !ok {
-				payload["command"] = desired.Metadata.Name
+	switch h.kind {
+	case "Tool", "Function":
+		for _, field := range []string{"id", "name"} {
+			if value, ok := payload[field].(string); !ok || strings.TrimSpace(value) == "" {
+				return nil, fmt.Errorf("%s spec.%s must be a non-empty string for creation/update", h.kind, field)
 			}
+		}
+		if id := stringValue(payload["id"]); id != strings.ToLower(id) {
+			return nil, fmt.Errorf("%s ID %q must be lowercase", h.kind, id)
 		}
 		if _, ok := payload["content"].(string); !ok {
 			return nil, fmt.Errorf("%s spec.content must be a string for creation/update", h.kind)
 		}
-	}
-	if h.kind == "Group" || h.kind == "Knowledge" {
-		if _, supplied := payload["name"]; !supplied {
-			payload["name"] = desired.Metadata.Name
+		if object, ok := payload["meta"].(map[string]any); !ok || object == nil {
+			return nil, fmt.Errorf("%s spec.meta must be a non-null object for creation/update", h.kind)
 		}
-		for _, field := range []string{"name", "description"} {
-			if _, ok := payload[field].(string); !ok {
-				return nil, fmt.Errorf("%s spec.%s must be a string for creation/update", h.kind, field)
+	case "Prompt":
+		for _, field := range []string{"command", "name"} {
+			if value, ok := payload[field].(string); !ok || strings.TrimSpace(value) == "" {
+				return nil, fmt.Errorf("Prompt spec.%s must be a non-empty string for creation/update", field)
 			}
+		}
+		if _, ok := payload["content"].(string); !ok {
+			return nil, errors.New("Prompt spec.content must be a string for creation/update")
+		}
+	case "Group", "Knowledge":
+		if value, ok := payload["name"].(string); !ok || strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("%s spec.name must be a non-empty string for creation/update", h.kind)
+		}
+		if _, ok := payload["description"].(string); !ok {
+			return nil, fmt.Errorf("%s spec.description must be a string for creation/update", h.kind)
+		}
+		if h.kind == "Group" {
+			delete(payload, "id")
+		}
+	case "Skill":
+		for _, field := range []string{"id", "name"} {
+			if value, ok := payload[field].(string); !ok || strings.TrimSpace(value) == "" {
+				return nil, fmt.Errorf("Skill spec.%s must be a non-empty string for creation/update", field)
+			}
+		}
+	case "Channel":
+		if value, ok := payload["name"].(string); !ok || strings.TrimSpace(value) == "" {
+			return nil, errors.New("Channel spec.name must be a non-empty string for creation/update")
 		}
 	}
 	return payload, nil
@@ -308,20 +320,13 @@ func (h endpointHandler) Delete(ctx context.Context, a *App, opts globalOptions,
 	return err
 }
 
-func (h endpointHandler) UpdateAccessGrants(ctx context.Context, a *App, opts globalOptions, current resourceState, grants []accessGrant) (*resourceState, error) {
-	if !h.SupportsAccessGrants() {
-		return nil, fmt.Errorf("access grants are unsupported for %s manifests", h.kind)
-	}
-	payload := map[string]any{"access_grants": grants}
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf(h.accessPath, url.PathEscape(current.ID)), body: jsonBody(payload), authRequired: true})
-	if err != nil {
-		return nil, err
-	}
-	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
+func (h accessEndpointHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
+	// Dedicated ACL actions own grants; resubmitting can re-filter permissions.
+	return h.endpointHandler.update(ctx, a, opts, current, desired, true)
+}
+
+func (h accessEndpointHandler) UpdateAccessGrants(ctx context.Context, a *App, opts globalOptions, current resourceState, grants []accessGrant) (*resourceState, error) {
+	return h.postAndFetch(ctx, a, opts, fmt.Sprintf(h.accessPath, url.PathEscape(current.ID)), map[string]any{"access_grants": grants})
 }
 
 func (h endpointHandler) decodeState(body []byte) (*resourceState, error) {
@@ -329,33 +334,49 @@ func (h endpointHandler) decodeState(body []byte) (*resourceState, error) {
 	if err := json.Unmarshal(body, &object); err != nil {
 		return nil, err
 	}
-	state := h.stateFromObject(object)
+	if object == nil {
+		return nil, fmt.Errorf("decode %s response: expected JSON object", h.kind)
+	}
+	state, err := h.stateFromObject(object)
+	if err != nil {
+		return nil, err
+	}
 	return &state, nil
 }
 
-func (h endpointHandler) stateFromObject(object map[string]any) resourceState {
+func (h endpointHandler) stateFromObject(object map[string]any) (resourceState, error) {
+	name := ""
+	for _, field := range h.identityFields {
+		if value := stringValue(object[field]); value != "" {
+			name = value
+			break
+		}
+	}
+	grants, err := decodeAccessGrants(object["access_grants"])
+	if err != nil {
+		return resourceState{}, fmt.Errorf("decode %s access_grants: %w", h.kind, err)
+	}
 	return resourceState{
-		Kind:         h.kind,
-		Name:         resourceName(object, h.identityFields),
+		Name:         name,
 		ID:           stringValue(object["id"]),
 		Spec:         managedSpec(object, h.managedFields),
-		AccessGrants: normalizeAccessGrants(accessGrantsFromValue(object["access_grants"])),
-	}
+		AccessGrants: normalizeAccessGrants(grants),
+	}, nil
 }
 
 func manifestHandlers() map[string]resourceHandler {
 	return map[string]resourceHandler{
 		"Channel":                  channelHandler{endpointHandler{kind: "Channel", listPath: "/api/v1/channels/list", getPath: "/api/v1/channels/%s", createPath: "/api/v1/channels/create", updatePath: "/api/v1/channels/%s/update", deletePath: "/api/v1/channels/%s/delete", identityFields: []string{"name", "id"}, managedFields: []string{"id", "name", "description", "is_private", "meta", "data", "access_grants"}}},
-		"Function":                 functionHandler{endpointHandler{kind: "Function", listPath: "/api/v1/functions/list", getPath: "/api/v1/functions/id/%s", createPath: "/api/v1/functions/create", updatePath: "/api/v1/functions/id/%s/update", deletePath: "/api/v1/functions/id/%s/delete", identityFields: []string{"id", "name"}, managedFields: []string{"id", "name", "content", "meta", "type", "is_active", "is_global"}}},
-		"FunctionValve":            valveHandler{kind: "FunctionValve", resource: "functions"},
+		"Function":                 functionHandler{endpointHandler{kind: "Function", listPath: "/api/v1/functions/list", getPath: "/api/v1/functions/id/%s", createPath: "/api/v1/functions/create", updatePath: "/api/v1/functions/id/%s/update", deletePath: "/api/v1/functions/id/%s/delete", fetchOnLookup: true, identityFields: []string{"id", "name"}, managedFields: []string{"id", "name", "content", "meta", "type", "is_active", "is_global"}}},
+		"FunctionValve":            valveHandler{resource: "functions"},
 		"Group":                    endpointHandler{kind: "Group", listPath: "/api/v1/groups/", getPath: "/api/v1/groups/id/%s", createPath: "/api/v1/groups/create", updatePath: "/api/v1/groups/id/%s/update", deletePath: "/api/v1/groups/id/%s/delete", identityFields: []string{"id", "name"}, managedFields: []string{"id", "name", "description", "permissions", "user_ids"}},
-		"Knowledge":                endpointHandler{kind: "Knowledge", listPath: "/api/v1/knowledge/", getPath: "/api/v1/knowledge/%s", createPath: "/api/v1/knowledge/create", updatePath: "/api/v1/knowledge/%s/update", deletePath: "/api/v1/knowledge/%s/delete", accessPath: "/api/v1/knowledge/%s/access/update", identityFields: []string{"name", "id"}},
+		"Knowledge":                accessEndpointHandler{endpointHandler: endpointHandler{kind: "Knowledge", listPath: "/api/v1/knowledge/", getPath: "/api/v1/knowledge/%s", createPath: "/api/v1/knowledge/create", updatePath: "/api/v1/knowledge/%s/update", deletePath: "/api/v1/knowledge/%s/delete", identityFields: []string{"name", "id"}}, accessPath: "/api/v1/knowledge/%s/access/update"},
 		"Model":                    modelHandler{},
-		"Prompt":                   endpointHandler{kind: "Prompt", listPath: "/api/v1/prompts/", getPath: "/api/v1/prompts/id/%s", createPath: "/api/v1/prompts/create", updatePath: "/api/v1/prompts/id/%s/update", deletePath: "/api/v1/prompts/id/%s/delete", accessPath: "/api/v1/prompts/id/%s/access/update", identityFields: []string{"command", "name", "id"}},
-		"Skill":                    endpointHandler{kind: "Skill", listPath: "/api/v1/skills/list", getPath: "/api/v1/skills/id/%s", createPath: "/api/v1/skills/create", updatePath: "/api/v1/skills/id/%s/update", deletePath: "/api/v1/skills/id/%s/delete", accessPath: "/api/v1/skills/id/%s/access/update", identityFields: []string{"id", "name"}, managedFields: []string{"id", "name", "description", "content", "meta", "is_active"}},
+		"Prompt":                   accessEndpointHandler{endpointHandler: endpointHandler{kind: "Prompt", listPath: "/api/v1/prompts/list", getPath: "/api/v1/prompts/id/%s", createPath: "/api/v1/prompts/create", updatePath: "/api/v1/prompts/id/%s/update", deletePath: "/api/v1/prompts/id/%s/delete", identityFields: []string{"command", "name", "id"}}, accessPath: "/api/v1/prompts/id/%s/access/update"},
+		"Skill":                    accessEndpointHandler{endpointHandler: endpointHandler{kind: "Skill", listPath: "/api/v1/skills/list", getPath: "/api/v1/skills/id/%s", createPath: "/api/v1/skills/create", updatePath: "/api/v1/skills/id/%s/update", deletePath: "/api/v1/skills/id/%s/delete", fetchOnLookup: true, identityFields: []string{"id", "name"}, managedFields: []string{"id", "name", "description", "content", "meta", "is_active"}}, accessPath: "/api/v1/skills/id/%s/access/update"},
 		"TerminalServerConnection": terminalServerConnectionHandler{},
-		"Tool":                     endpointHandler{kind: "Tool", listPath: "/api/v1/tools/list", getPath: "/api/v1/tools/id/%s", createPath: "/api/v1/tools/create", updatePath: "/api/v1/tools/id/%s/update", deletePath: "/api/v1/tools/id/%s/delete", accessPath: "/api/v1/tools/id/%s/access/update", identityFields: []string{"name", "id"}},
-		"ToolValve":                valveHandler{kind: "ToolValve", resource: "tools"},
+		"Tool":                     accessEndpointHandler{endpointHandler: endpointHandler{kind: "Tool", listPath: "/api/v1/tools/list", getPath: "/api/v1/tools/id/%s", createPath: "/api/v1/tools/create", updatePath: "/api/v1/tools/id/%s/update", deletePath: "/api/v1/tools/id/%s/delete", fetchOnLookup: true, identityFields: []string{"name", "id"}}, accessPath: "/api/v1/tools/id/%s/access/update"},
+		"ToolValve":                valveHandler{resource: "tools"},
 	}
 }
 
@@ -367,14 +388,6 @@ func (h functionHandler) Create(ctx context.Context, a *App, opts globalOptions,
 	return h.reconcileState(ctx, a, opts, *state, desired)
 }
 
-func (h functionHandler) Lookup(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
-	state, err := h.endpointHandler.Lookup(ctx, a, opts, desired)
-	if err != nil || state == nil {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
-}
-
 func (h functionHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
 	state, err := h.endpointHandler.Update(ctx, a, opts, current, desired)
 	if err != nil || state == nil {
@@ -384,106 +397,67 @@ func (h functionHandler) Update(ctx context.Context, a *App, opts globalOptions,
 }
 
 func (h functionHandler) reconcileState(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
-	state, err := h.reconcileActive(ctx, a, opts, current, desired)
+	state, err := h.reconcileToggle(ctx, a, opts, &current, desired, "is_active", "/toggle")
 	if err != nil {
 		return nil, err
 	}
-	value, managed := desired.Spec["is_global"]
+	return h.reconcileToggle(ctx, a, opts, state, desired, "is_global", "/toggle/global")
+}
+
+func (h functionHandler) reconcileToggle(ctx context.Context, a *App, opts globalOptions, state *resourceState, desired manifestDocument, field string, suffix string) (*resourceState, error) {
+	value, managed := desired.Spec[field]
 	if !managed {
 		return state, nil
 	}
 	want, ok := value.(bool)
 	if !ok {
-		return nil, errors.New("Function spec.is_global must be a boolean")
+		return nil, fmt.Errorf("Function spec.%s must be a boolean", field)
 	}
-	actual, ok := state.Spec["is_global"].(bool)
+	actual, ok := state.Spec[field].(bool)
 	if !ok {
-		return nil, errors.New("Function response is missing boolean is_global")
+		return nil, fmt.Errorf("Function response is missing boolean %s", field)
 	}
 	if actual == want {
 		return state, nil
 	}
-	if _, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf("/api/v1/functions/id/%s/toggle/global", url.PathEscape(state.ID)), authRequired: true}); err != nil {
+	if _, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf("/api/v1/functions/id/%s%s", url.PathEscape(state.ID), suffix), authRequired: true}); err != nil {
 		return nil, err
 	}
 	updated, err := h.Fetch(ctx, a, opts, state.ID)
 	if err != nil {
 		return nil, err
 	}
-	actual, ok = updated.Spec["is_global"].(bool)
-	if !ok || actual != want {
-		return nil, fmt.Errorf("Function global state did not converge: want is_global=%t", want)
+	actual, ok = updated.Spec[field].(bool)
+	if field == "is_global" {
+		if !ok || actual != want {
+			return nil, fmt.Errorf("Function global state did not converge: want is_global=%t", want)
+		}
+		return updated, nil
+	}
+	if !ok {
+		return nil, fmt.Errorf("Function response is missing boolean %s", field)
+	}
+	if actual != want {
+		return nil, fmt.Errorf("Function activation did not converge: got %s=%t, want %t", field, actual, want)
 	}
 	return updated, nil
-}
-
-func (h functionHandler) reconcileActive(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
-	desiredValue, managed := desired.Spec["is_active"]
-	if !managed {
-		return &current, nil
-	}
-	desiredActive, ok := desiredValue.(bool)
-	if !ok {
-		return nil, errors.New("Function spec.is_active must be a boolean")
-	}
-	currentActive, ok := current.Spec["is_active"].(bool)
-	if !ok {
-		return nil, errors.New("Function response is missing boolean is_active")
-	}
-	if currentActive == desiredActive {
-		return &current, nil
-	}
-	if _, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf("/api/v1/functions/id/%s/toggle", url.PathEscape(current.ID)), authRequired: true}); err != nil {
-		return nil, err
-	}
-	updated, err := h.Fetch(ctx, a, opts, current.ID)
-	if err != nil {
-		return nil, err
-	}
-	updatedActive, ok := updated.Spec["is_active"].(bool)
-	if !ok {
-		return nil, errors.New("Function response is missing boolean is_active")
-	}
-	if updatedActive != desiredActive {
-		return nil, fmt.Errorf("Function activation did not converge: got is_active=%t, want %t", updatedActive, desiredActive)
-	}
-	return updated, nil
-}
-
-func (h valveHandler) Kind() string { return h.kind }
-
-func (h valveHandler) SupportsAccessGrants() bool { return false }
-
-func (h valveHandler) List(context.Context, *App, globalOptions) ([]resourceState, error) {
-	return nil, fmt.Errorf("%s manifests do not support list or sync pruning", h.kind)
 }
 
 func (h valveHandler) Lookup(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
-	return h.Fetch(ctx, a, opts, strings.ToLower(desired.Metadata.Name))
-}
-
-func (h valveHandler) Fetch(ctx context.Context, a *App, opts globalOptions, id string) (*resourceState, error) {
+	id := desired.Metadata.Name
 	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodGet, path: h.valvesPath(id), authRequired: true})
 	if err != nil {
 		return nil, err
 	}
-	return h.decodeState(id, body)
+	return h.decodeState(id, body, true)
 }
 
 func (h valveHandler) Create(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
-	return h.updateValves(ctx, a, opts, strings.ToLower(desired.Metadata.Name), desired.Spec)
+	return h.updateValves(ctx, a, opts, desired.Metadata.Name, desired.Spec)
 }
 
 func (h valveHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
 	return h.updateValves(ctx, a, opts, firstNonEmpty(current.ID, desired.Metadata.Name), desired.Spec)
-}
-
-func (h valveHandler) Delete(context.Context, *App, globalOptions, resourceState) error {
-	return fmt.Errorf("%s manifests do not support delete or sync pruning", h.kind)
-}
-
-func (h valveHandler) UpdateAccessGrants(context.Context, *App, globalOptions, resourceState, []accessGrant) (*resourceState, error) {
-	return nil, fmt.Errorf("access grants are unsupported for %s manifests", h.kind)
 }
 
 func (h valveHandler) updateValves(ctx context.Context, a *App, opts globalOptions, id string, spec map[string]any) (*resourceState, error) {
@@ -491,38 +465,25 @@ func (h valveHandler) updateValves(ctx context.Context, a *App, opts globalOptio
 	if err != nil {
 		return nil, err
 	}
-	return h.decodeState(id, body)
+	return h.decodeState(id, body, false)
 }
 
-func (h valveHandler) decodeState(id string, body []byte) (*resourceState, error) {
+func (h valveHandler) decodeState(id string, body []byte, allowNull bool) (*resourceState, error) {
 	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-		return nil, nil
+		if allowNull {
+			return nil, nil
+		}
+		return nil, errors.New("decode valve response: expected JSON object")
 	}
 	var spec map[string]any
 	if err := json.Unmarshal(body, &spec); err != nil {
 		return nil, err
 	}
-	return &resourceState{Kind: h.kind, Name: id, ID: id, Spec: spec}, nil
+	return &resourceState{Name: id, ID: id, Spec: spec}, nil
 }
 
 func (h valveHandler) valvesPath(id string) string {
 	return fmt.Sprintf("/api/v1/%s/id/%s/valves", h.resource, url.PathEscape(id))
-}
-
-func (h terminalServerConnectionHandler) Kind() string { return "TerminalServerConnection" }
-
-func (h terminalServerConnectionHandler) SupportsAccessGrants() bool { return true }
-
-func (h terminalServerConnectionHandler) List(ctx context.Context, a *App, opts globalOptions) ([]resourceState, error) {
-	cfg, err := a.fetchTerminalServerConfig(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	states := make([]resourceState, 0, len(cfg.connections))
-	for _, conn := range cfg.connections {
-		states = append(states, h.stateFromConnection(conn))
-	}
-	return states, nil
 }
 
 func (h terminalServerConnectionHandler) Lookup(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
@@ -532,26 +493,12 @@ func (h terminalServerConnectionHandler) Lookup(ctx context.Context, a *App, opt
 	}
 	_, conn, err := lookupTerminalServerConnection(cfg.connections, desired.Metadata.Name)
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, errTerminalServerConnectionNotFound) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	state := h.stateFromConnection(conn)
-	return &state, nil
-}
-
-func (h terminalServerConnectionHandler) Fetch(ctx context.Context, a *App, opts globalOptions, id string) (*resourceState, error) {
-	cfg, err := a.fetchTerminalServerConfig(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	_, conn, err := lookupTerminalServerConnection(cfg.connections, id)
-	if err != nil {
-		return nil, err
-	}
-	state := h.stateFromConnection(conn)
-	return &state, nil
+	return h.stateFromConnection(conn)
 }
 
 func (h terminalServerConnectionHandler) Create(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
@@ -572,7 +519,7 @@ func (h terminalServerConnectionHandler) Update(ctx context.Context, a *App, opt
 	if err != nil {
 		return nil, err
 	}
-	idx, currentConn, err := lookupTerminalServerConnection(cfg.connections, firstNonEmpty(current.ID, current.Name, desired.Metadata.Name))
+	idx, currentConn, err := lookupTerminalServerConnection(cfg.connections, firstNonEmpty(current.ID, desired.Metadata.Name))
 	if err != nil {
 		return nil, err
 	}
@@ -584,16 +531,12 @@ func (h terminalServerConnectionHandler) Update(ctx context.Context, a *App, opt
 	return h.postAndFetch(ctx, a, opts, cfg, current.ID)
 }
 
-func (h terminalServerConnectionHandler) Delete(context.Context, *App, globalOptions, resourceState) error {
-	return errors.New("TerminalServerConnection manifests do not support delete or sync pruning")
-}
-
 func (h terminalServerConnectionHandler) UpdateAccessGrants(ctx context.Context, a *App, opts globalOptions, current resourceState, grants []accessGrant) (*resourceState, error) {
 	cfg, err := a.fetchTerminalServerConfig(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	idx, conn, err := lookupTerminalServerConnection(cfg.connections, firstNonEmpty(current.ID, current.Name))
+	idx, conn, err := lookupTerminalServerConnection(cfg.connections, current.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -601,7 +544,7 @@ func (h terminalServerConnectionHandler) UpdateAccessGrants(ctx context.Context,
 		return nil, err
 	}
 	cfg.connections[idx] = conn
-	return h.postAndFetch(ctx, a, opts, cfg, firstNonEmpty(current.ID, current.Name))
+	return h.postAndFetch(ctx, a, opts, cfg, current.ID)
 }
 
 func (h terminalServerConnectionHandler) postAndFetch(ctx context.Context, a *App, opts globalOptions, cfg *terminalServerConfig, ref string) (*resourceState, error) {
@@ -613,16 +556,15 @@ func (h terminalServerConnectionHandler) postAndFetch(ctx context.Context, a *Ap
 	if err != nil {
 		return nil, err
 	}
-	posted := cfg
-	if decoded, err := decodeTerminalServerConfig(response); err == nil {
-		posted = decoded
+	posted, err := decodeTerminalServerConfig(response)
+	if err != nil {
+		return nil, fmt.Errorf("decode terminal server config response: %w", err)
 	}
 	_, conn, err := lookupTerminalServerConnection(posted.connections, ref)
 	if err != nil {
 		return nil, err
 	}
-	state := h.stateFromConnection(conn)
-	return &state, nil
+	return h.stateFromConnection(conn)
 }
 
 func (h terminalServerConnectionHandler) connectionFromManifest(current map[string]any, desired manifestDocument) (map[string]any, error) {
@@ -635,17 +577,23 @@ func (h terminalServerConnectionHandler) connectionFromManifest(current map[stri
 	for key, value := range desired.Spec {
 		conn[key] = value
 	}
-	if strings.TrimSpace(stringValue(conn["id"])) == "" {
-		conn["id"] = desired.Metadata.Name
+	for _, field := range []string{"id", "url"} {
+		if value, ok := conn[field].(string); !ok || strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("TerminalServerConnection spec.%s must be a non-empty string for creation/update", field)
+		}
 	}
-	if strings.TrimSpace(stringValue(conn["name"])) == "" {
-		conn["name"] = desired.Metadata.Name
+	if current == nil && stringValue(conn["id"]) != desired.Metadata.Name {
+		return nil, fmt.Errorf("TerminalServerConnection identity is inconsistent: metadata.name %q must match spec.id %q", desired.Metadata.Name, stringValue(conn["id"]))
 	}
 	grants := desired.AccessGrants
-	if !desired.HasAccessGrants {
-		grants = terminalServerAccessGrants(current)
+	if grants == nil && current != nil {
+		var err error
+		grants, err = terminalServerAccessGrants(current)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if desired.HasAccessGrants || len(grants) > 0 {
+	if desired.AccessGrants != nil || len(grants) > 0 {
 		if err := setTerminalServerAccessGrants(conn, grants); err != nil {
 			return nil, err
 		}
@@ -653,20 +601,23 @@ func (h terminalServerConnectionHandler) connectionFromManifest(current map[stri
 	return conn, nil
 }
 
-func (h terminalServerConnectionHandler) stateFromConnection(conn map[string]any) resourceState {
+func (h terminalServerConnectionHandler) stateFromConnection(conn map[string]any) (*resourceState, error) {
+	grants, err := terminalServerAccessGrants(conn)
+	if err != nil {
+		return nil, err
+	}
 	id := stringValue(conn["id"])
-	return resourceState{
-		Kind:         h.Kind(),
-		Name:         firstNonEmpty(id, stringValue(conn["name"])),
+	return &resourceState{
+		Name:         id,
 		ID:           id,
 		Spec:         terminalServerManifestSpec(conn),
-		AccessGrants: terminalServerAccessGrants(conn),
-	}
+		AccessGrants: grants,
+	}, nil
 }
 
 func terminalServerManifestSpec(conn map[string]any) map[string]any {
 	spec := copySpec(conn)
-	config := terminalServerConfigObject(conn)
+	config, _ := conn["config"].(map[string]any)
 	if config == nil {
 		return spec
 	}
@@ -680,22 +631,11 @@ func terminalServerManifestSpec(conn map[string]any) map[string]any {
 	return spec
 }
 
-func (h modelHandler) Kind() string { return "Model" }
-
-func (h modelHandler) SupportsAccessGrants() bool { return true }
-
-func (h channelHandler) SupportsAccessGrants() bool { return true }
-
 func (h channelHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
 	latest, err := h.Fetch(ctx, a, opts, current.ID)
 	if err != nil {
 		return nil, err
 	}
-	payload := copySpec(latest.Spec)
-	for key, value := range desired.Spec {
-		payload[key] = value
-	}
-	desired.Spec = payload
 	return h.endpointHandler.Update(ctx, a, opts, *latest, desired)
 }
 
@@ -706,15 +646,7 @@ func (h channelHandler) UpdateAccessGrants(ctx context.Context, a *App, opts glo
 	}
 	payload := copySpec(latest.Spec)
 	payload["access_grants"] = grants
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: fmt.Sprintf(h.updatePath, url.PathEscape(current.ID)), body: jsonBody(payload), authRequired: true})
-	if err != nil {
-		return nil, err
-	}
-	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
+	return h.postAndFetch(ctx, a, opts, fmt.Sprintf(h.updatePath, url.PathEscape(current.ID)), payload)
 }
 
 func (h modelHandler) List(ctx context.Context, a *App, opts globalOptions) ([]resourceState, error) {
@@ -722,9 +654,13 @@ func (h modelHandler) List(ctx context.Context, a *App, opts globalOptions) ([]r
 	if err != nil {
 		return nil, err
 	}
-	var states []resourceState
+	states := make([]resourceState, 0, len(objects))
 	for _, object := range objects {
-		states = append(states, h.stateFromObject(object))
+		state, err := h.stateFromObject(object)
+		if err != nil {
+			return nil, err
+		}
+		states = append(states, state)
 	}
 	return states, nil
 }
@@ -751,34 +687,16 @@ func (h modelHandler) Fetch(ctx context.Context, a *App, opts globalOptions, id 
 }
 
 func (h modelHandler) Create(ctx context.Context, a *App, opts globalOptions, desired manifestDocument) (*resourceState, error) {
-	payload := modelPayload(desired.Spec)
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: "/api/v1/models/create", body: jsonBody(payload), authRequired: true})
-	if err != nil {
-		return nil, err
-	}
-	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
+	return h.postAndFetch(ctx, a, opts, "/api/v1/models/create", modelManagedSpec(desired.Spec))
 }
 
 func (h modelHandler) Update(ctx context.Context, a *App, opts globalOptions, current resourceState, desired manifestDocument) (*resourceState, error) {
-	payload := modelPayload(desired.Spec)
+	payload := modelManagedSpec(desired.Spec)
 	payload["id"] = current.ID
 	if _, managed := desired.Spec["is_active"]; !managed {
 		payload["is_active"] = current.Spec["is_active"]
 	}
-	payload["access_grants"] = normalizeAccessGrants(current.AccessGrants)
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: "/api/v1/models/model/update", body: jsonBody(payload), authRequired: true})
-	if err != nil {
-		return nil, err
-	}
-	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
-	}
-	return h.Fetch(ctx, a, opts, state.ID)
+	return h.postAndFetch(ctx, a, opts, "/api/v1/models/model/update", payload)
 }
 
 func (h modelHandler) Delete(ctx context.Context, a *App, opts globalOptions, current resourceState) error {
@@ -807,13 +725,20 @@ func (h modelHandler) Delete(ctx context.Context, a *App, opts globalOptions, cu
 
 func (h modelHandler) UpdateAccessGrants(ctx context.Context, a *App, opts globalOptions, current resourceState, grants []accessGrant) (*resourceState, error) {
 	payload := map[string]any{"id": current.ID, "name": firstNonEmpty(current.Name, current.ID), "access_grants": grants}
-	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: "/api/v1/models/model/access/update", body: jsonBody(payload), authRequired: true})
+	return h.postAndFetch(ctx, a, opts, "/api/v1/models/model/access/update", payload)
+}
+
+func (h modelHandler) postAndFetch(ctx context.Context, a *App, opts globalOptions, path string, payload map[string]any) (*resourceState, error) {
+	body, err := a.doRequest(ctx, opts, requestSpec{method: http.MethodPost, path: path, body: jsonBody(payload), authRequired: true})
 	if err != nil {
 		return nil, err
 	}
 	state, err := h.decodeState(body)
-	if err != nil || state == nil || state.ID == "" {
-		return state, err
+	if err != nil {
+		return nil, err
+	}
+	if state.ID == "" {
+		return nil, errors.New("decode Model response: missing id")
 	}
 	return h.Fetch(ctx, a, opts, state.ID)
 }
@@ -823,54 +748,73 @@ func (h modelHandler) decodeState(body []byte) (*resourceState, error) {
 	if err := json.Unmarshal(body, &object); err != nil {
 		return nil, err
 	}
-	state := h.stateFromObject(object)
+	if object == nil {
+		return nil, errors.New("decode Model response: expected JSON object")
+	}
+	state, err := h.stateFromObject(object)
+	if err != nil {
+		return nil, err
+	}
 	return &state, nil
 }
 
-func (h modelHandler) stateFromObject(object map[string]any) resourceState {
+func (h modelHandler) stateFromObject(object map[string]any) (resourceState, error) {
+	grants, err := decodeAccessGrants(object["access_grants"])
+	if err != nil {
+		return resourceState{}, fmt.Errorf("decode Model access_grants: %w", err)
+	}
 	return resourceState{
-		Kind:         h.Kind(),
 		Name:         stringValue(object["id"]),
 		ID:           stringValue(object["id"]),
 		Spec:         modelManagedSpec(object),
-		AccessGrants: normalizeAccessGrants(accessGrantsFromValue(object["access_grants"])),
-	}
+		AccessGrants: normalizeAccessGrants(grants),
+	}, nil
 }
 
-func (a *App) runManifests(ctx context.Context, opts globalOptions, args []string) int {
-	if isHelp(args) {
+func (a *App) runManifests(ctx context.Context, opts globalOptions, flags commandFlags, args []string) int {
+	if len(args) == 0 {
 		a.printManifestsHelp(a.out)
 		return 0
 	}
 	action := args[0]
-	flags, pos, err := parseCommandFlags(args[1:])
-	if err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
-	}
+	pos := args[1:]
 	if len(pos) != 0 {
 		fmt.Fprintf(a.err, "unexpected manifest argument %q\n", pos[0])
 		return 1
 	}
 	manifestOpts := manifestOptions{
 		files:       splitCSV(flags.values["file"]),
-		directories: splitCSV(firstNonEmpty(flags.values["directory"], flags.values["dir"])),
-		output:      firstNonEmpty(flags.values["output"], opts.output, "table"),
+		directories: splitCSV(flags.values["directory"]),
+		output:      firstNonEmpty(opts.output, "table"),
 		dryRun:      flags.bools["dry-run"],
 		scope:       flags.values["scope"],
-		yes:         flags.bools["yes"] || flags.bools["confirm"],
+		yes:         flags.bools["yes"],
 	}
 
 	switch action {
 	case "diff", "apply", "sync":
-		return a.runManifestWorkflow(ctx, opts, action, manifestOpts)
-	case "help", "-h", "--help":
-		a.printManifestsHelp(a.out)
+		if err := a.runManifestWorkflow(ctx, opts, action, manifestOpts); err != nil {
+			return a.failRequest(err, opts.token)
+		}
 		return 0
 	default:
 		fmt.Fprintf(a.err, "unknown manifests command %q\n", action)
 		return 1
 	}
+}
+
+func splitCSV(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
 
 func (a *App) printManifestsHelp(w io.Writer) {
@@ -882,126 +826,108 @@ Usage:
   oictl manifests sync --scope knowledge|models|prompts|tools|skills|functions|groups|channels|all (--file resource.json | --directory manifests/) [--dry-run] [--yes]
 
 Workflows:
-  diff   Preview create, update, delete, access-grant, unchanged, and unsupported actions without mutation
+  diff   Preview create, update, delete, access-grant, and unchanged actions without mutation
   apply  Create or update declared resources without pruning omitted remote resources
   sync   Reconcile a scoped remote set to manifests and prune omitted resources after confirmation
 
 Flags:
-  --file path        JSON or YAML manifest file to load; comma-separated paths are accepted
-  --directory path   Directory of JSON/YAML manifests to load deterministically; --dir is an alias
+  --file path        JSON (.json) or YAML (.yaml) manifest file to load; comma-separated paths are accepted
+  --directory path   Directory of .json/.yaml manifests to load deterministically; comma-separated paths are accepted
   --output string    Output format: table or json (default table)
   --dry-run          Produce a plan for apply or sync without sending mutation requests
   --scope string     Sync scope: knowledge, models, prompts, tools, skills, functions, groups, channels, or all
   --yes              Confirm destructive sync delete actions
-  --confirm          Alias for --yes
 
 Supported manifest kinds include ToolValve, FunctionValve, and TerminalServerConnection. Valve manifests and terminal server connections are not pruned by sync.
 `)
 }
 
-func (a *App) runManifestWorkflow(ctx context.Context, opts globalOptions, action string, manifestOpts manifestOptions) int {
+func (a *App) runManifestWorkflow(ctx context.Context, opts globalOptions, action string, manifestOpts manifestOptions) error {
 	handlers := manifestHandlers()
 	docs, err := loadManifestDocuments(manifestOpts, handlers)
 	if err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
+		return err
 	}
 	pruneKinds, err := syncScopeKinds(action, manifestOpts.scope)
 	if err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
+		return err
 	}
-	resolver := principalResolver{app: a, opts: opts, userCache: map[string][]principalUser{}}
-	dependencies := manifestDependencies{}
+	resolver := principalResolver{app: a, opts: opts}
 	if action == "apply" && !manifestOpts.dryRun {
-		dependencies, err = preflightManifestDependencies(ctx, docs, handlers, &resolver)
+		dependencies, err := preflightManifestDependencies(ctx, docs, handlers, &resolver)
 		if err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
+			return err
 		}
-	}
-	if action != "apply" || manifestOpts.dryRun || !dependencies.hasDeferred() {
-		if err := resolver.resolveDocuments(ctx, docs); err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
-		}
-	}
-	if action == "apply" && !manifestOpts.dryRun && dependencies.hasDeferred() {
-		// Validate identities and create payloads across the whole set before
-		// any phase mutates it. Valve reads wait for their owners; other
-		// resource lookups are safe now.
-		var identityDocs []manifestDocument
-		for _, doc := range docs {
-			if doc.Kind != "ToolValve" && doc.Kind != "FunctionValve" {
-				identityDocs = append(identityDocs, doc)
-			}
-		}
-		if _, err := buildManifestPlan(ctx, a, opts, identityDocs, handlers, nil); err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
-		}
-		phases, err := dependencies.documentPhases(docs)
-		if err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
-		}
-		plan := manifestPlan{}
-		for _, phaseIndexes := range phases {
-			phase := make([]manifestDocument, 0, len(phaseIndexes))
-			for _, index := range phaseIndexes {
-				phase = append(phase, docs[index])
-			}
-			if err := ensureResolvedGroupGrants(phase); err != nil {
-				fmt.Fprintln(a.err, err)
-				return 1
-			}
-			phasePlan, err := buildManifestPlan(ctx, a, opts, phase, handlers, nil)
+		if dependencies.hasDeferred() {
+			plan, err := a.applyPhasedManifests(ctx, opts, docs, handlers, dependencies)
 			if err != nil {
-				fmt.Fprintln(a.err, err)
-				return 1
+				return err
 			}
-			if err := executeManifestPlan(ctx, a, opts, phasePlan, action); err != nil {
-				fmt.Fprintln(a.err, err)
-				return 1
-			}
-			if err := dependencies.resolveAppliedGroups(ctx, a, opts, docs, handlers["Group"]); err != nil {
-				fmt.Fprintln(a.err, err)
-				return 1
-			}
-			plan.Actions = append(plan.Actions, phasePlan.Actions...)
+			return writePlan(a.out, plan, manifestOpts.output)
 		}
-		if err := writePlan(a.out, plan, manifestOpts.output); err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
-		}
-		return 0
+	} else if err := resolver.resolveDocuments(ctx, docs); err != nil {
+		return err
 	}
 	plan, err := buildManifestPlan(ctx, a, opts, docs, handlers, pruneKinds)
 	if err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
+		return err
 	}
-	if action == "sync" && plan.hasDestructiveActions() && !manifestOpts.dryRun && !manifestOpts.yes {
+	hasDeletes := slices.ContainsFunc(plan.Actions, func(a planAction) bool { return a.Action == "delete" })
+	if action == "sync" && hasDeletes && !manifestOpts.dryRun && !manifestOpts.yes {
 		_ = writePlan(a.err, plan, "table")
-		fmt.Fprintln(a.err, "destructive sync actions require --yes")
-		return 1
+		return errors.New("destructive sync actions require --yes")
 	}
-	if action == "diff" || manifestOpts.dryRun {
-		if err := writePlan(a.out, plan, manifestOpts.output); err != nil {
-			fmt.Fprintln(a.err, err)
-			return 1
+	if action != "diff" && !manifestOpts.dryRun {
+		if err := executeManifestPlan(ctx, a, opts, plan, action); err != nil {
+			return err
 		}
-		return 0
 	}
-	if err := executeManifestPlan(ctx, a, opts, plan, action); err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
+	return writePlan(a.out, plan, manifestOpts.output)
+}
+
+func (a *App) applyPhasedManifests(ctx context.Context, opts globalOptions, docs []manifestDocument, handlers map[string]resourceHandler, dependencies manifestDependencies) (manifestPlan, error) {
+	// Validate identities and create payloads across the whole set before
+	// any phase mutates it. Valve reads wait for their owners; other
+	// resource lookups are safe now.
+	var identityDocs []manifestDocument
+	for _, doc := range docs {
+		if doc.Kind != "ToolValve" && doc.Kind != "FunctionValve" {
+			identityDocs = append(identityDocs, doc)
+		}
 	}
-	if err := writePlan(a.out, plan, manifestOpts.output); err != nil {
-		fmt.Fprintln(a.err, err)
-		return 1
+	if _, err := buildManifestPlan(ctx, a, opts, identityDocs, handlers, nil); err != nil {
+		return manifestPlan{}, err
 	}
-	return 0
+	phases, err := dependencies.documentPhases(docs)
+	if err != nil {
+		return manifestPlan{}, err
+	}
+	plan := manifestPlan{}
+	for _, phaseIndexes := range phases {
+		phase := make([]manifestDocument, 0, len(phaseIndexes))
+		for _, index := range phaseIndexes {
+			phase = append(phase, docs[index])
+		}
+		if err := ensureResolvedGroupGrants(phase); err != nil {
+			return manifestPlan{}, err
+		}
+		phasePlan, err := buildManifestPlan(ctx, a, opts, phase, handlers, nil)
+		if err != nil {
+			return manifestPlan{}, err
+		}
+		if err := executeManifestPlan(ctx, a, opts, phasePlan, "apply"); err != nil {
+			return manifestPlan{}, err
+		}
+		if err := dependencies.resolveAppliedGroups(ctx, a, opts, docs, handlers["Group"]); err != nil {
+			return manifestPlan{}, err
+		}
+		plan.Actions = append(plan.Actions, phasePlan.Actions...)
+	}
+	return plan, nil
+}
+
+func canonicalOwnerID(doc manifestDocument) string {
+	return firstNonEmpty(stringValue(doc.Spec["id"]), doc.Metadata.Name)
 }
 
 func loadManifestDocuments(opts manifestOptions, handlers map[string]resourceHandler) ([]manifestDocument, error) {
@@ -1024,9 +950,7 @@ func loadManifestDocuments(opts manifestOptions, handlers map[string]resourceHan
 		}
 		identity := doc.Kind + "/" + doc.Metadata.Name
 		if doc.Kind == "Tool" || doc.Kind == "Function" {
-			identity = doc.Kind + "/" + strings.ToLower(firstNonEmpty(stringValue(doc.Spec["id"]), doc.Metadata.Name))
-		} else if doc.Kind == "ToolValve" || doc.Kind == "FunctionValve" {
-			identity = doc.Kind + "/" + strings.ToLower(doc.Metadata.Name)
+			identity = doc.Kind + "/" + canonicalOwnerID(doc)
 		}
 		if previous, ok := seen[identity]; ok {
 			return nil, fmt.Errorf("duplicate manifest identity %s (canonical) in %s and %s", identity, previous, doc.Source)
@@ -1055,7 +979,8 @@ func discoverManifestPaths(opts manifestOptions) ([]string, error) {
 			if entry.IsDir() {
 				return nil
 			}
-			if isSupportedManifestExtension(path) {
+			switch filepath.Ext(path) {
+			case ".json", ".yaml":
 				paths = append(paths, path)
 			}
 			return nil
@@ -1067,93 +992,213 @@ func discoverManifestPaths(opts manifestOptions) ([]string, error) {
 	return paths, nil
 }
 
-func isSupportedManifestExtension(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".json", ".yaml", ".yml":
-		return true
-	default:
-		return false
-	}
-}
-
 func readManifestDocument(path string) (manifestDocument, error) {
+	ext := filepath.Ext(path)
+	if ext != ".json" && ext != ".yaml" {
+		return manifestDocument{}, fmt.Errorf("manifest %s has unsupported extension %q; expected .json or .yaml", path, ext)
+	}
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return manifestDocument{}, fmt.Errorf("read manifest %s: %w", path, err)
 	}
-	var doc manifestDocument
-	switch ext := strings.ToLower(filepath.Ext(path)); ext {
-	case ".yaml", ".yml":
-		if err := yaml.Unmarshal(body, &doc); err != nil {
-			return manifestDocument{}, fmt.Errorf("parse manifest %s: %w", path, err)
-		}
-		var raw map[string]any
-		if err := yaml.Unmarshal(body, &raw); err != nil {
-			return manifestDocument{}, fmt.Errorf("parse manifest %s: %w", path, err)
-		}
-		_, doc.HasAccessGrants = raw["access_grants"]
-	default:
-		if err := json.Unmarshal(body, &doc); err != nil {
-			return manifestDocument{}, fmt.Errorf("parse manifest %s: %w", path, err)
-		}
+	var raw any
+	switch ext {
+	case ".json":
+		raw, err = decodeSingleJSONValue(body)
+	case ".yaml":
+		raw, err = decodeSingleYAMLValue(body)
 	}
-	doc.Source = path
+	if err != nil {
+		return manifestDocument{}, fmt.Errorf("parse manifest %s: %w", path, err)
+	}
+	doc, err := decodeManifestObject(path, raw)
+	if err != nil {
+		return manifestDocument{}, err
+	}
 	if err := normalizeManifestDocument(&doc); err != nil {
 		return manifestDocument{}, err
 	}
 	return doc, nil
 }
 
+func decodeSingleJSONValue(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("unexpected trailing JSON data")
+		}
+		return nil, err
+	}
+	return value, nil
+}
+
+func decodeSingleYAMLValue(data []byte) (any, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("empty YAML document")
+		}
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("multiple YAML documents are not supported")
+		}
+		return nil, err
+	}
+	if _, err := json.Marshal(value); err != nil {
+		return nil, fmt.Errorf("YAML value is not JSON-compatible: %w", err)
+	}
+	return value, nil
+}
+
+func decodeManifestObject(path string, raw any) (manifestDocument, error) {
+	obj, ok := raw.(map[string]any)
+	if !ok || obj == nil {
+		return manifestDocument{}, fmt.Errorf("parse manifest %s: manifest must be an object", path)
+	}
+	doc := manifestDocument{Source: path}
+	for key, value := range obj {
+		switch key {
+		case "apiVersion":
+			text, ok := value.(string)
+			if !ok {
+				return manifestDocument{}, fmt.Errorf("parse manifest %s: apiVersion must be a string", path)
+			}
+			doc.APIVersion = text
+		case "kind":
+			text, ok := value.(string)
+			if !ok {
+				return manifestDocument{}, fmt.Errorf("parse manifest %s: kind must be a string", path)
+			}
+			doc.Kind = text
+		case "metadata":
+			meta, ok := value.(map[string]any)
+			if !ok || meta == nil {
+				return manifestDocument{}, fmt.Errorf("parse manifest %s: metadata must be an object", path)
+			}
+			for metaKey, metaValue := range meta {
+				if metaKey != "name" {
+					return manifestDocument{}, fmt.Errorf("parse manifest %s: unknown metadata field %q", path, metaKey)
+				}
+				name, ok := metaValue.(string)
+				if !ok {
+					return manifestDocument{}, fmt.Errorf("parse manifest %s: metadata.name must be a string", path)
+				}
+				doc.Metadata.Name = name
+			}
+		case "spec":
+			spec, ok := value.(map[string]any)
+			if !ok || spec == nil {
+				return manifestDocument{}, fmt.Errorf("parse manifest %s: spec must be a non-null object", path)
+			}
+			doc.Spec = spec
+		case "access_grants":
+			grants, err := decodeStrictAccessGrants(value)
+			if err != nil {
+				return manifestDocument{}, fmt.Errorf("parse manifest %s: %w", path, err)
+			}
+			doc.AccessGrants = grants
+		default:
+			return manifestDocument{}, fmt.Errorf("parse manifest %s: unknown field %q", path, key)
+		}
+	}
+	return doc, nil
+}
+
+func decodeStrictAccessGrants(raw any) ([]accessGrant, error) {
+	if raw == nil {
+		return nil, errors.New("access_grants must be an array, not null")
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, errors.New("access_grants must be an array")
+	}
+	grants := make([]accessGrant, 0, len(items))
+	for _, item := range items {
+		grant, err := decodeStrictAccessGrant(item)
+		if err != nil {
+			return nil, err
+		}
+		grants = append(grants, grant)
+	}
+	return grants, nil
+}
+
+func decodeStrictAccessGrant(raw any) (accessGrant, error) {
+	obj, ok := raw.(map[string]any)
+	if !ok || obj == nil {
+		return accessGrant{}, errors.New("access grant entry must be an object")
+	}
+	var grant accessGrant
+	for key, value := range obj {
+		text, ok := value.(string)
+		switch key {
+		case "principal_type":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.PrincipalType = text
+		case "principal_id":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.PrincipalID = text
+		case "principal_ref":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.PrincipalRef = text
+		case "principal_email":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.PrincipalEmail = text
+		case "principal_name":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.PrincipalName = text
+		case "permission":
+			if !ok {
+				return accessGrant{}, fmt.Errorf("access grant field %q must be a string", key)
+			}
+			grant.Permission = text
+		default:
+			return accessGrant{}, fmt.Errorf("unknown access grant field %q", key)
+		}
+	}
+	return grant, nil
+}
+
 func normalizeManifestDocument(doc *manifestDocument) error {
 	var err error
-	doc.APIVersion, err = renderManifestString(doc.Source, doc.APIVersion)
-	if err != nil {
-		return err
+	for _, field := range []*string{&doc.APIVersion, &doc.Kind, &doc.Metadata.Name} {
+		if *field, err = renderManifestString(doc.Source, *field); err != nil {
+			return err
+		}
 	}
-	doc.Kind, err = renderManifestString(doc.Source, doc.Kind)
-	if err != nil {
-		return err
-	}
-	doc.Metadata.Name, err = renderManifestString(doc.Source, doc.Metadata.Name)
-	if err != nil {
-		return err
-	}
-	renderedSpec, err := renderManifestValue(doc.Source, doc.Spec)
-	if err != nil {
-		return err
-	}
-	if renderedSpec == nil {
-		doc.Spec = nil
-	} else if spec, ok := renderedSpec.(map[string]any); ok {
-		doc.Spec = spec
-	} else {
-		return fmt.Errorf("manifest %s spec must be an object", doc.Source)
+	if doc.Spec != nil {
+		if _, err := renderManifestValue(doc.Source, doc.Spec); err != nil {
+			return err
+		}
 	}
 	for i := range doc.AccessGrants {
 		grant := &doc.AccessGrants[i]
-		if grant.PrincipalType, err = renderManifestString(doc.Source, grant.PrincipalType); err != nil {
-			return err
-		}
-		if grant.PrincipalID, err = renderManifestString(doc.Source, grant.PrincipalID); err != nil {
-			return err
-		}
-		if grant.PrincipalRef, err = renderManifestString(doc.Source, grant.PrincipalRef); err != nil {
-			return err
-		}
-		if grant.PrincipalEmail, err = renderManifestString(doc.Source, grant.PrincipalEmail); err != nil {
-			return err
-		}
-		if grant.PrincipalName, err = renderManifestString(doc.Source, grant.PrincipalName); err != nil {
-			return err
-		}
-		if grant.Permission, err = renderManifestString(doc.Source, grant.Permission); err != nil {
-			return err
+		for _, field := range []*string{&grant.PrincipalType, &grant.PrincipalID, &grant.PrincipalRef, &grant.PrincipalEmail, &grant.PrincipalName, &grant.Permission} {
+			if *field, err = renderManifestString(doc.Source, *field); err != nil {
+				return err
+			}
 		}
 	}
-	if err := resolveManifestContentFile(doc); err != nil {
-		return err
-	}
-	return nil
+	return resolveManifestContentFile(doc)
 }
 
 func renderManifestValue(source string, value any) (any, error) {
@@ -1275,7 +1320,12 @@ func validateManifestDocument(doc *manifestDocument, handlers map[string]resourc
 	}
 	handler, ok := handlers[doc.Kind]
 	if !ok {
-		return fmt.Errorf("manifest %s kind %q is unsupported; supported kinds: %s", doc.Source, doc.Kind, strings.Join(supportedManifestKinds(handlers), ", "))
+		kinds := make([]string, 0, len(handlers))
+		for kind := range handlers {
+			kinds = append(kinds, kind)
+		}
+		sort.Strings(kinds)
+		return fmt.Errorf("manifest %s kind %q is unsupported; supported kinds: %s", doc.Source, doc.Kind, strings.Join(kinds, ", "))
 	}
 	if strings.TrimSpace(doc.Metadata.Name) == "" {
 		return fmt.Errorf("manifest %s missing metadata.name", doc.Source)
@@ -1287,19 +1337,52 @@ func validateManifestDocument(doc *manifestDocument, handlers map[string]resourc
 		return err
 	}
 	if doc.Kind == "Model" {
-		if err := validateAndNormalizeModelDocument(doc); err != nil {
+		if err := validateModelDocument(doc); err != nil {
 			return err
 		}
 	}
-	if doc.HasAccessGrants {
-		if !handler.SupportsAccessGrants() {
+	if doc.AccessGrants != nil {
+		if _, ok := handler.(grantResourceHandler); !ok {
 			return fmt.Errorf("manifest %s kind %s does not support access_grants", doc.Source, doc.Kind)
 		}
-		grants, err := validateAndNormalizeAccessGrants(doc.AccessGrants)
+		grants, err := validateAccessGrants(doc.AccessGrants, true)
 		if err != nil {
 			return fmt.Errorf("manifest %s invalid access_grants: %w", doc.Source, err)
 		}
 		doc.AccessGrants = grants
+	}
+	return nil
+}
+
+func validateModelDocument(doc *manifestDocument) error {
+	rawID, supplied := doc.Spec["id"]
+	if !supplied {
+		return fmt.Errorf("manifest %s kind Model requires spec.id", doc.Source)
+	}
+	id, ok := rawID.(string)
+	if !ok || strings.TrimSpace(id) == "" {
+		return fmt.Errorf("manifest %s Model spec.id must be a non-empty string", doc.Source)
+	}
+	if id != doc.Metadata.Name {
+		return fmt.Errorf("manifest %s Model identity is inconsistent: metadata.name %q must match spec.id %q", doc.Source, doc.Metadata.Name, id)
+	}
+	name, ok := doc.Spec["name"].(string)
+	if !ok || strings.TrimSpace(name) == "" {
+		return fmt.Errorf("manifest %s kind Model requires spec.name", doc.Source)
+	}
+	if rawBase, supplied := doc.Spec["base_model_id"]; supplied && rawBase != nil {
+		if _, ok := rawBase.(string); !ok {
+			return fmt.Errorf("manifest %s Model spec.base_model_id must be a string or null", doc.Source)
+		}
+	}
+	for _, field := range []string{"meta", "params"} {
+		value, supplied := doc.Spec[field]
+		if !supplied {
+			return fmt.Errorf("manifest %s kind Model requires spec.%s object", doc.Source, field)
+		}
+		if object, ok := value.(map[string]any); !ok || object == nil {
+			return fmt.Errorf("manifest %s Model spec.%s must be a non-null object", doc.Source, field)
+		}
 	}
 	return nil
 }
@@ -1328,6 +1411,17 @@ func validateManifestFields(doc manifestDocument) error {
 				return fmt.Errorf("%s spec.meta must be an object", doc.Kind)
 			}
 		}
+		if doc.Kind == "Tool" || doc.Kind == "Function" {
+			ownerID := canonicalOwnerID(doc)
+			if ownerID != strings.ToLower(ownerID) {
+				return fmt.Errorf("%s ID %q must be lowercase", doc.Kind, ownerID)
+			}
+		}
+	}
+	if doc.Kind == "ToolValve" || doc.Kind == "FunctionValve" {
+		if doc.Metadata.Name != strings.ToLower(doc.Metadata.Name) {
+			return fmt.Errorf("%s metadata.name %q must be lowercase", doc.Kind, doc.Metadata.Name)
+		}
 	}
 	for _, field := range []string{"is_active", "is_global"} {
 		if value, supplied := doc.Spec[field]; supplied && (doc.Kind == "Model" || doc.Kind == "Skill" || doc.Kind == "Function") {
@@ -1351,7 +1445,6 @@ type planAction struct {
 	Changes       []fieldChange     `json:"changes,omitempty"`
 	GrantsAdded   []accessGrant     `json:"grants_added,omitempty"`
 	GrantsRemoved []accessGrant     `json:"grants_removed,omitempty"`
-	Message       string            `json:"message,omitempty"`
 	Desired       *manifestDocument `json:"-"`
 	Current       *resourceState    `json:"-"`
 	Handler       resourceHandler   `json:"-"`
@@ -1423,6 +1516,9 @@ func (d manifestDependencies) documentPhases(docs []manifestDocument) ([][]int, 
 func (d manifestDependencies) resolveAppliedGroups(ctx context.Context, a *App, opts globalOptions, docs []manifestDocument, handler resourceHandler) error {
 	resolved := map[string]resourceState{}
 	for docIndex := range docs {
+		if docs[docIndex].AccessGrants == nil {
+			continue
+		}
 		for grantIndex := range docs[docIndex].AccessGrants {
 			grant := docs[docIndex].AccessGrants[grantIndex]
 			if grant.PrincipalType != "group" || grant.PrincipalID != "" {
@@ -1455,9 +1551,7 @@ func (d manifestDependencies) resolveAppliedGroups(ctx context.Context, a *App, 
 				state = *current
 				resolved[owner] = state
 			}
-			grant.PrincipalID = state.ID
-			grant.PrincipalRef, grant.PrincipalEmail, grant.PrincipalName = "", "", ""
-			docs[docIndex].AccessGrants[grantIndex] = grant
+			docs[docIndex].AccessGrants[grantIndex] = grant.withPrincipalID(state.ID)
 		}
 		docs[docIndex].AccessGrants = normalizeAccessGrants(docs[docIndex].AccessGrants)
 	}
@@ -1495,8 +1589,12 @@ func preflightManifestDependencies(ctx context.Context, docs []manifestDocument,
 		}
 		states, ok := ownerStates[ownerKind]
 		if !ok {
+			ownerHandler, ok := handlers[ownerKind].(syncResourceHandler)
+			if !ok {
+				return manifestDependencies{}, fmt.Errorf("%s manifests do not support list or sync pruning", ownerKind)
+			}
 			var err error
-			states, err = handlers[ownerKind].List(ctx, resolver.app, resolver.opts)
+			states, err = ownerHandler.List(ctx, resolver.app, resolver.opts)
 			if err != nil {
 				return manifestDependencies{}, err
 			}
@@ -1514,10 +1612,8 @@ func preflightManifestDependencies(ctx context.Context, docs []manifestDocument,
 		}
 	}
 
-	var groups []principalGroup
-	groupsRead := false
 	for docIndex := range docs {
-		if !docs[docIndex].HasAccessGrants {
+		if docs[docIndex].AccessGrants == nil {
 			continue
 		}
 		for grantIndex := range docs[docIndex].AccessGrants {
@@ -1531,13 +1627,9 @@ func preflightManifestDependencies(ctx context.Context, docs []manifestDocument,
 				continue
 			}
 			selectorKind, selector := grantSelector(grant)
-			if !groupsRead {
-				var err error
-				groups, err = resolver.groups(ctx)
-				if err != nil {
-					return manifestDependencies{}, err
-				}
-				groupsRead = true
+			groups, err := resolver.groups(ctx)
+			if err != nil {
+				return manifestDependencies{}, err
 			}
 			remote := matchingPrincipalGroups(groups, selectorKind, selector)
 			if len(remote) > 1 {
@@ -1548,9 +1640,7 @@ func preflightManifestDependencies(ctx context.Context, docs []manifestDocument,
 				return manifestDependencies{}, fmt.Errorf("manifest %s %s/%s invalid access_grants: group principal %q is ambiguous", docs[docIndex].Source, docs[docIndex].Kind, docs[docIndex].Metadata.Name, selector)
 			}
 			if len(remote) == 1 {
-				grant.PrincipalID = remote[0].ID
-				grant.PrincipalRef, grant.PrincipalEmail, grant.PrincipalName = "", "", ""
-				docs[docIndex].AccessGrants[grantIndex] = grant
+				docs[docIndex].AccessGrants[grantIndex] = grant.withPrincipalID(remote[0].ID)
 				continue
 			}
 			if len(sameSet) == 0 {
@@ -1568,7 +1658,7 @@ func preflightManifestDependencies(ctx context.Context, docs []manifestDocument,
 func matchingOwnerDocuments(docs []manifestDocument, kind string, selector string) []manifestDocument {
 	var matches []manifestDocument
 	for _, doc := range docs {
-		if doc.Kind == kind && strings.ToLower(firstNonEmpty(stringValue(doc.Spec["id"]), doc.Metadata.Name)) == strings.ToLower(selector) {
+		if doc.Kind == kind && canonicalOwnerID(doc) == selector {
 			matches = append(matches, doc)
 		}
 	}
@@ -1578,7 +1668,7 @@ func matchingOwnerDocuments(docs []manifestDocument, kind string, selector strin
 func matchingOwnerStates(states []resourceState, selector string) []resourceState {
 	var matches []resourceState
 	for _, state := range states {
-		if state.ID == strings.ToLower(selector) {
+		if state.ID == selector {
 			matches = append(matches, state)
 		}
 	}
@@ -1591,7 +1681,7 @@ func matchingGroupDocuments(docs []manifestDocument, selectorKind string, select
 		if doc.Kind != "Group" {
 			continue
 		}
-		name := firstNonEmpty(stringValue(doc.Spec["name"]), doc.Metadata.Name)
+		name := stringValue(doc.Spec["name"])
 		id := stringValue(doc.Spec["id"])
 		if selectorKind == "name" && name == selector || selectorKind == "ref" && (doc.Metadata.Name == selector || id == selector || name == selector) {
 			matches = append(matches, doc)
@@ -1630,7 +1720,7 @@ func groupSpecForCompare(spec map[string]any) map[string]any {
 	return normalized
 }
 
-func buildManifestPlan(ctx context.Context, a *App, opts globalOptions, docs []manifestDocument, handlers map[string]resourceHandler, pruneKinds map[string]bool) (manifestPlan, error) {
+func buildManifestPlan(ctx context.Context, a *App, opts globalOptions, docs []manifestDocument, handlers map[string]resourceHandler, pruneKinds []string) (manifestPlan, error) {
 	plan := manifestPlan{}
 	resolved := map[string]string{}
 	channelCreates := map[string]string{}
@@ -1644,18 +1734,19 @@ func buildManifestPlan(ctx context.Context, a *App, opts globalOptions, docs []m
 		}
 		if current == nil {
 			if doc.Kind == "Tool" || doc.Kind == "Function" {
-				key := doc.Kind + "/" + strings.ToLower(firstNonEmpty(stringValue(doc.Spec["id"]), doc.Metadata.Name))
+				key := doc.Kind + "/" + canonicalOwnerID(doc)
 				if owner, exists := ownerCreates[key]; exists {
 					return manifestPlan{}, fmt.Errorf("manifests %s and %s create the same canonical owner %s", owner, doc.Metadata.Name, key)
 				}
 				ownerCreates[key] = doc.Metadata.Name
 			}
 			if doc.Kind == "Channel" {
-				name := strings.ToLower(firstNonEmpty(stringValue(doc.Spec["name"]), doc.Metadata.Name))
-				if owner, exists := channelCreates[name]; exists {
-					return manifestPlan{}, fmt.Errorf("Channel manifests %s and %s create the same canonical name %q", owner, doc.Metadata.Name, name)
+				if name := strings.ToLower(stringValue(doc.Spec["name"])); name != "" {
+					if owner, exists := channelCreates[name]; exists {
+						return manifestPlan{}, fmt.Errorf("Channel manifests %s and %s create the same canonical name %q", owner, doc.Metadata.Name, name)
+					}
+					channelCreates[name] = doc.Metadata.Name
 				}
-				channelCreates[name] = doc.Metadata.Name
 			}
 			plan.Actions = append(plan.Actions, planAction{Action: "create", Kind: doc.Kind, Name: doc.Metadata.Name, Desired: &docs[i], Handler: handler})
 			continue
@@ -1666,40 +1757,40 @@ func buildManifestPlan(ctx context.Context, a *App, opts globalOptions, docs []m
 		}
 		resolved[key] = doc.Metadata.Name
 		desiredSpec, currentSpec := doc.Spec, current.Spec
-		if doc.Kind == "Channel" {
+		switch doc.Kind {
+		case "Channel":
 			desiredSpec = canonicalChannelSpec(desiredSpec)
 			currentSpec = canonicalChannelSpec(currentSpec)
-		}
-		if doc.Kind == "Group" {
+		case "Group":
 			desiredSpec = groupSpecForCompare(desiredSpec)
 			currentSpec = groupSpecForCompare(currentSpec)
-		}
-		if doc.Kind == "Function" || doc.Kind == "Tool" {
-			desiredSpec, currentSpec = functionSpecsForCompare(desiredSpec, currentSpec, doc.Kind)
-			desiredSpec = copySpec(desiredSpec)
-			if id, supplied := desiredSpec["id"].(string); supplied {
-				desiredSpec["id"] = strings.ToLower(id)
-			}
+		case "Function", "Tool":
+			currentSpec = functionSpecForCompare(desiredSpec, currentSpec, doc.Kind)
+		case "Model":
+			desiredSpec = normalizeModelSpecForCompare(desiredSpec)
+			currentSpec = normalizeModelSpecForCompare(currentSpec)
 		}
 		changes := diffSpec(desiredSpec, currentSpec)
-		if doc.Kind == "Model" {
-			changes = diffSpec(normalizeModelSpecForCompare(doc.Spec), normalizeModelSpecForCompare(current.Spec))
-		}
 		if len(changes) > 0 {
 			plan.Actions = append(plan.Actions, planAction{Action: "update", Kind: doc.Kind, Name: doc.Metadata.Name, ID: current.ID, Changes: changes, Desired: &docs[i], Current: current, Handler: handler})
 		}
-		if doc.HasAccessGrants {
+		grantsChanged := false
+		if doc.AccessGrants != nil {
 			added, removed := diffGrants(doc.AccessGrants, current.AccessGrants)
-			if len(added) > 0 || len(removed) > 0 {
+			grantsChanged = len(added) > 0 || len(removed) > 0
+			if grantsChanged {
 				plan.Actions = append(plan.Actions, planAction{Action: "replace-grants", Kind: doc.Kind, Name: doc.Metadata.Name, ID: current.ID, GrantsAdded: added, GrantsRemoved: removed, Desired: &docs[i], Current: current, Handler: handler})
 			}
 		}
-		if len(changes) == 0 && (!doc.HasAccessGrants || grantsEqual(doc.AccessGrants, current.AccessGrants)) {
+		if len(changes) == 0 && !grantsChanged {
 			plan.Actions = append(plan.Actions, planAction{Action: "unchanged", Kind: doc.Kind, Name: doc.Metadata.Name, ID: current.ID, Desired: &docs[i], Current: current, Handler: handler})
 		}
 	}
-	for kind := range pruneKinds {
-		handler := handlers[kind]
+	for _, kind := range pruneKinds {
+		handler, ok := handlers[kind].(syncResourceHandler)
+		if !ok {
+			return manifestPlan{}, fmt.Errorf("%s manifests do not support list or sync pruning", kind)
+		}
 		states, err := handler.List(ctx, a, opts)
 		if err != nil {
 			return manifestPlan{}, err
@@ -1733,16 +1824,15 @@ func executeManifestPlan(ctx context.Context, a *App, opts globalOptions, plan m
 	if err := validateManifestPlan(plan); err != nil {
 		return err
 	}
-	created := map[string]resourceState{}
 	latest := map[string]*resourceState{}
 	managedACL := map[string]planAction{}
 	for _, action := range plan.Actions {
 		key := action.Kind + "/" + action.Name
-		if action.Desired != nil && action.Desired.HasAccessGrants && action.Action != "unchanged" {
+		if action.Desired != nil && action.Desired.AccessGrants != nil && action.Action != "unchanged" {
 			managedACL[key] = action
 		}
 		switch action.Action {
-		case "unchanged", "unsupported":
+		case "unchanged":
 			continue
 		case "create":
 			state, err := action.Handler.Create(ctx, a, opts, *action.Desired)
@@ -1751,16 +1841,12 @@ func executeManifestPlan(ctx context.Context, a *App, opts globalOptions, plan m
 			}
 			if state != nil {
 				latest[key] = state
-				created[action.Kind+"/"+action.Name] = *state
-				if action.Desired.HasAccessGrants {
-					updated, err := action.Handler.UpdateAccessGrants(ctx, a, opts, *state, action.Desired.AccessGrants)
+				if action.Desired.AccessGrants != nil {
+					updated, err := replaceActionGrants(ctx, a, opts, action, *state)
 					if err != nil {
-						return fmt.Errorf("replace grants for %s/%s: %w", action.Kind, action.Name, err)
+						return err
 					}
 					latest[key] = updated
-					if updated != nil && !grantsEqual(action.Desired.AccessGrants, updated.AccessGrants) {
-						return fmt.Errorf("server filtered access grants for %s/%s", action.Kind, action.Name)
-					}
 				}
 			}
 		case "update":
@@ -1770,23 +1856,20 @@ func executeManifestPlan(ctx context.Context, a *App, opts globalOptions, plan m
 			}
 			latest[key] = updated
 		case "replace-grants":
-			current := action.Current
-			if createdState, ok := created[action.Kind+"/"+action.Name]; ok {
-				current = &createdState
-			}
-			updated, err := action.Handler.UpdateAccessGrants(ctx, a, opts, *current, action.Desired.AccessGrants)
+			updated, err := replaceActionGrants(ctx, a, opts, action, *action.Current)
 			if err != nil {
-				return fmt.Errorf("replace grants for %s/%s: %w", action.Kind, action.Name, err)
-			}
-			if updated != nil && !grantsEqual(action.Desired.AccessGrants, updated.AccessGrants) {
-				return fmt.Errorf("server filtered access grants for %s/%s", action.Kind, action.Name)
+				return err
 			}
 			latest[key] = updated
 		case "delete":
 			if workflow != "sync" {
 				continue
 			}
-			if err := action.Handler.Delete(ctx, a, opts, *action.Current); err != nil {
+			syncHandler, ok := action.Handler.(syncResourceHandler)
+			if !ok {
+				return fmt.Errorf("delete %s/%s: %s manifests do not support delete or sync pruning", action.Kind, action.Name, action.Kind)
+			}
+			if err := syncHandler.Delete(ctx, a, opts, *action.Current); err != nil {
 				return fmt.Errorf("delete %s/%s: %w", action.Kind, action.Name, err)
 			}
 		}
@@ -1802,17 +1885,36 @@ func executeManifestPlan(ctx context.Context, a *App, opts globalOptions, plan m
 	return nil
 }
 
+func replaceActionGrants(ctx context.Context, a *App, opts globalOptions, action planAction, target resourceState) (*resourceState, error) {
+	grantHandler, ok := action.Handler.(grantResourceHandler)
+	if !ok {
+		return nil, fmt.Errorf("replace grants for %s/%s: access grants are unsupported for %s manifests", action.Kind, action.Name, action.Kind)
+	}
+	updated, err := grantHandler.UpdateAccessGrants(ctx, a, opts, target, action.Desired.AccessGrants)
+	if err != nil {
+		return nil, fmt.Errorf("replace grants for %s/%s: %w", action.Kind, action.Name, err)
+	}
+	if updated != nil && !grantsEqual(action.Desired.AccessGrants, updated.AccessGrants) {
+		return nil, fmt.Errorf("server filtered access grants for %s/%s", action.Kind, action.Name)
+	}
+	return updated, nil
+}
+
 func validateManifestPlan(plan manifestPlan) error {
 	retained, deleted := map[string]bool{}, map[string]bool{}
 	for _, action := range plan.Actions {
-		if action.Kind == "TerminalServerConnection" && action.Action == "update" {
-			if _, err := (terminalServerConnectionHandler{}).connectionFromManifest(action.Current.Spec, *action.Desired); err != nil {
-				return err
+		if action.Kind == "TerminalServerConnection" && (action.Action == "create" || action.Action == "update") {
+			var currentSpec map[string]any
+			if action.Current != nil {
+				currentSpec = action.Current.Spec
+			}
+			if _, err := (terminalServerConnectionHandler{}).connectionFromManifest(currentSpec, *action.Desired); err != nil {
+				return fmt.Errorf("%s %s/%s: %w", action.Action, action.Kind, action.Name, err)
 			}
 		}
-		if (action.Action == "create" || action.Action == "update") && (action.Kind == "Tool" || action.Kind == "Function" || action.Kind == "Prompt" || action.Kind == "Group" || action.Kind == "Knowledge") {
-			// Use the same payload defaults and requirements as Create, before
-			// any action (or dependency phase) is allowed to mutate resources.
+		if (action.Action == "create" || action.Action == "update") && (action.Kind == "Tool" || action.Kind == "Function" || action.Kind == "Prompt" || action.Kind == "Group" || action.Kind == "Knowledge" || action.Kind == "Skill" || action.Kind == "Channel") {
+			// Use the same native form requirements as Create/Update before any
+			// action (or dependency phase) is allowed to mutate resources.
 			if _, err := (endpointHandler{kind: action.Kind}).manifestPayload(*action.Desired, action.Current); err != nil {
 				return fmt.Errorf("%s %s/%s: %w", action.Action, action.Kind, action.Name, err)
 			}
@@ -1873,75 +1975,45 @@ func writePlan(w io.Writer, plan manifestPlan, output string) error {
 	return nil
 }
 
-func syncScopeKinds(action string, scope string) (map[string]bool, error) {
+type syncScopeSpec struct {
+	name string
+	kind string
+}
+
+var canonicalSyncScopes = []syncScopeSpec{
+	{name: "channels", kind: "Channel"},
+	{name: "functions", kind: "Function"},
+	{name: "groups", kind: "Group"},
+	{name: "knowledge", kind: "Knowledge"},
+	{name: "models", kind: "Model"},
+	{name: "prompts", kind: "Prompt"},
+	{name: "skills", kind: "Skill"},
+	{name: "tools", kind: "Tool"},
+}
+
+func syncScopeKinds(action string, scope string) ([]string, error) {
 	if action != "sync" {
 		return nil, nil
 	}
 	if strings.TrimSpace(scope) == "" {
 		return nil, errors.New("manifests sync requires --scope knowledge|models|prompts|tools|skills|functions|groups|channels|all")
 	}
-	switch strings.ToLower(scope) {
-	case "knowledge":
-		return map[string]bool{"Knowledge": true}, nil
-	case "model", "models":
-		return map[string]bool{"Model": true}, nil
-	case "prompt", "prompts":
-		return map[string]bool{"Prompt": true}, nil
-	case "tool", "tools":
-		return map[string]bool{"Tool": true}, nil
-	case "skill", "skills":
-		return map[string]bool{"Skill": true}, nil
-	case "function", "functions":
-		return map[string]bool{"Function": true}, nil
-	case "group", "groups":
-		return map[string]bool{"Group": true}, nil
-	case "channel", "channels":
-		return map[string]bool{"Channel": true}, nil
-	case "all":
-		return map[string]bool{"Channel": true, "Function": true, "Group": true, "Knowledge": true, "Model": true, "Prompt": true, "Skill": true, "Tool": true}, nil
-	default:
-		return nil, fmt.Errorf("unsupported sync scope %q", scope)
+	if scope == "all" {
+		kinds := make([]string, 0, len(canonicalSyncScopes))
+		for _, entry := range canonicalSyncScopes {
+			kinds = append(kinds, entry.kind)
+		}
+		return kinds, nil
 	}
-}
-
-func supportedManifestKinds(handlers map[string]resourceHandler) []string {
-	kinds := make([]string, 0, len(handlers))
-	for kind := range handlers {
-		kinds = append(kinds, kind)
-	}
-	sort.Strings(kinds)
-	return kinds
-}
-
-func validateAndNormalizeModelDocument(doc *manifestDocument) error {
-	id := strings.TrimSpace(stringValue(doc.Spec["id"]))
-	if id == "" {
-		doc.Spec["id"] = doc.Metadata.Name
-	} else if id != doc.Metadata.Name {
-		return fmt.Errorf("manifest %s Model identity is inconsistent: metadata.name %q must match spec.id %q", doc.Source, doc.Metadata.Name, id)
-	}
-	if strings.TrimSpace(stringValue(doc.Spec["name"])) == "" {
-		return fmt.Errorf("manifest %s kind Model requires spec.name", doc.Source)
-	}
-	if doc.Spec["meta"] == nil {
-		doc.Spec["meta"] = map[string]any{}
-	}
-	if doc.Spec["params"] == nil {
-		doc.Spec["params"] = map[string]any{}
-	}
-	return nil
-}
-
-func (p manifestPlan) hasDestructiveActions() bool {
-	for _, action := range p.Actions {
-		if action.Action == "delete" {
-			return true
+	for _, entry := range canonicalSyncScopes {
+		if entry.name == scope {
+			return []string{entry.kind}, nil
 		}
 	}
-	return false
+	return nil, fmt.Errorf("unsupported sync scope %q", scope)
 }
 
-func validateAndNormalizeAccessGrants(grants []accessGrant) ([]accessGrant, error) {
+func validateAccessGrants(grants []accessGrant, allowSelectors bool) ([]accessGrant, error) {
 	validated := make([]accessGrant, 0, len(grants))
 	for _, grant := range grants {
 		grant.PrincipalType = strings.TrimSpace(grant.PrincipalType)
@@ -1953,54 +2025,37 @@ func validateAndNormalizeAccessGrants(grants []accessGrant) ([]accessGrant, erro
 		if grant.PrincipalType != "user" && grant.PrincipalType != "group" {
 			return nil, errors.New("only user and group grant principal types are supported")
 		}
-		selectors := 0
-		for _, selector := range []string{grant.PrincipalID, grant.PrincipalRef, grant.PrincipalEmail, grant.PrincipalName} {
-			if selector != "" {
-				selectors++
+		if allowSelectors {
+			selectors := 0
+			for _, selector := range []string{grant.PrincipalID, grant.PrincipalRef, grant.PrincipalEmail, grant.PrincipalName} {
+				if selector != "" {
+					selectors++
+				}
 			}
-		}
-		if selectors == 0 {
-			return nil, errors.New("exactly one principal selector is required")
-		}
-		if selectors > 1 {
-			return nil, errors.New("only one principal selector is allowed")
-		}
-		if grant.PrincipalEmail != "" && grant.PrincipalType != "user" {
-			return nil, errors.New("principal_email is only supported for user grants")
-		}
-		if refType, refValue, ok := splitPrincipalRef(grant.PrincipalRef); ok {
-			if refValue == "" {
-				return nil, errors.New("principal_ref selector is required")
+			if selectors == 0 {
+				return nil, errors.New("exactly one principal selector is required")
 			}
-			if refType != grant.PrincipalType {
-				return nil, fmt.Errorf("principal_ref type %q does not match principal_type %q", refType, grant.PrincipalType)
+			if selectors > 1 {
+				return nil, errors.New("only one principal selector is allowed")
 			}
-		}
-		if grant.Permission != "read" && grant.Permission != "write" {
-			return nil, errors.New("only read and write permissions are supported")
-		}
-		validated = append(validated, grant)
-	}
-	return normalizeAccessGrants(validated), nil
-}
-
-func validateAndNormalizeResolvedAccessGrants(grants []accessGrant) ([]accessGrant, error) {
-	validated := make([]accessGrant, 0, len(grants))
-	for _, grant := range grants {
-		grant.PrincipalType = strings.TrimSpace(grant.PrincipalType)
-		grant.PrincipalID = strings.TrimSpace(grant.PrincipalID)
-		grant.PrincipalRef = strings.TrimSpace(grant.PrincipalRef)
-		grant.PrincipalEmail = strings.TrimSpace(grant.PrincipalEmail)
-		grant.PrincipalName = strings.TrimSpace(grant.PrincipalName)
-		grant.Permission = strings.TrimSpace(grant.Permission)
-		if grant.PrincipalType != "user" && grant.PrincipalType != "group" {
-			return nil, errors.New("only user and group grant principal types are supported")
-		}
-		if grant.PrincipalID == "" {
-			return nil, errors.New("principal_id is required")
-		}
-		if grant.PrincipalRef != "" || grant.PrincipalEmail != "" || grant.PrincipalName != "" {
-			return nil, errors.New("principal_ref, principal_email, and principal_name are only supported in manifests")
+			if grant.PrincipalEmail != "" && grant.PrincipalType != "user" {
+				return nil, errors.New("principal_email is only supported for user grants")
+			}
+			if refType, refValue, ok := splitPrincipalRef(grant.PrincipalRef); ok {
+				if refValue == "" {
+					return nil, errors.New("principal_ref selector is required")
+				}
+				if refType != grant.PrincipalType {
+					return nil, fmt.Errorf("principal_ref type %q does not match principal_type %q", refType, grant.PrincipalType)
+				}
+			}
+		} else {
+			if grant.PrincipalRef != "" || grant.PrincipalEmail != "" || grant.PrincipalName != "" {
+				return nil, errors.New("principal_ref, principal_email, and principal_name are only supported in manifests")
+			}
+			if grant.PrincipalID == "" {
+				return nil, errors.New("principal_id is required")
+			}
 		}
 		if grant.Permission != "read" && grant.Permission != "write" {
 			return nil, errors.New("only read and write permissions are supported")
@@ -2018,9 +2073,7 @@ func normalizeAccessGrants(grants []accessGrant) []accessGrant {
 			unresolved = append(unresolved, grant)
 			continue
 		}
-		grant.PrincipalRef = ""
-		grant.PrincipalEmail = ""
-		grant.PrincipalName = ""
+		grant = grant.withPrincipalID(grant.PrincipalID)
 		key := grant.PrincipalType + "\x00" + grant.PrincipalID + "\x00" + grant.Permission
 		seen[key] = grant
 	}
@@ -2039,7 +2092,7 @@ func normalizeAccessGrants(grants []accessGrant) []accessGrant {
 
 func (r *principalResolver) resolveDocuments(ctx context.Context, docs []manifestDocument) error {
 	for docIndex := range docs {
-		if !docs[docIndex].HasAccessGrants {
+		if docs[docIndex].AccessGrants == nil {
 			continue
 		}
 		for grantIndex := range docs[docIndex].AccessGrants {
@@ -2056,39 +2109,30 @@ func (r *principalResolver) resolveDocuments(ctx context.Context, docs []manifes
 
 func (r *principalResolver) resolveGrant(ctx context.Context, doc manifestDocument, grant accessGrant) (accessGrant, error) {
 	if grant.PrincipalID != "" {
-		grant.PrincipalRef = ""
-		grant.PrincipalEmail = ""
-		grant.PrincipalName = ""
-		return grant, nil
+		return grant.withPrincipalID(grant.PrincipalID), nil
 	}
 	selectorKind, selector := grantSelector(grant)
 	if selector == "" {
 		return grant, fmt.Errorf("manifest %s %s/%s invalid access_grants: exactly one principal selector is required", doc.Source, doc.Kind, doc.Metadata.Name)
 	}
-	resolvedID, err := r.resolvePrincipalID(ctx, grant.PrincipalType, selectorKind, selector)
+	var resolvedID string
+	var err error
+	switch grant.PrincipalType {
+	case "user":
+		resolvedID, err = r.resolveUserID(ctx, selectorKind, selector)
+	case "group":
+		resolvedID, err = r.resolveGroupID(ctx, selectorKind, selector)
+	default:
+		err = fmt.Errorf("unsupported principal_type %q", grant.PrincipalType)
+	}
 	if err != nil {
 		return grant, fmt.Errorf("manifest %s %s/%s invalid access_grants: %w", doc.Source, doc.Kind, doc.Metadata.Name, err)
 	}
-	grant.PrincipalID = resolvedID
-	grant.PrincipalRef = ""
-	grant.PrincipalEmail = ""
-	grant.PrincipalName = ""
-	return grant, nil
-}
-
-func (r *principalResolver) resolvePrincipalID(ctx context.Context, principalType string, selectorKind string, selector string) (string, error) {
-	switch principalType {
-	case "user":
-		return r.resolveUserID(ctx, selectorKind, selector)
-	case "group":
-		return r.resolveGroupID(ctx, selectorKind, selector)
-	default:
-		return "", fmt.Errorf("unsupported principal_type %q", principalType)
-	}
+	return grant.withPrincipalID(resolvedID), nil
 }
 
 func (r *principalResolver) resolveUserID(ctx context.Context, selectorKind string, selector string) (string, error) {
-	users, err := r.users(ctx, selector)
+	users, err := r.users(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -2111,7 +2155,7 @@ func (r *principalResolver) resolveUserID(ctx context.Context, selectorKind stri
 				matches = append(matches, user)
 			}
 		case "ref":
-			if user.ID == selector || user.Email == selector || user.Name == selector {
+			if user.Email == selector || user.Name == selector {
 				matches = append(matches, user)
 			}
 		}
@@ -2157,12 +2201,9 @@ func matchingPrincipalGroups(groups []principalGroup, selectorKind string, selec
 	return matches
 }
 
-func (r *principalResolver) users(ctx context.Context, selector string) ([]principalUser, error) {
-	if r.userCache == nil {
-		r.userCache = map[string][]principalUser{}
-	}
-	if users, ok := r.userCache[""]; ok {
-		return users, nil
+func (r *principalResolver) users(ctx context.Context) ([]principalUser, error) {
+	if r.userCache != nil {
+		return r.userCache, nil
 	}
 	objects, err := r.app.listAllResources(ctx, r.opts, "/api/v1/users/")
 	if err != nil {
@@ -2172,12 +2213,12 @@ func (r *principalResolver) users(ctx context.Context, selector string) ([]princ
 	for _, object := range objects {
 		users = append(users, principalUser{ID: stringValue(object["id"]), Name: stringValue(object["name"]), Email: stringValue(object["email"])})
 	}
-	r.userCache[""] = users
+	r.userCache = users
 	return users, nil
 }
 
 func (r *principalResolver) groups(ctx context.Context) ([]principalGroup, error) {
-	if r.groupsRead {
+	if r.groupCache != nil {
 		return r.groupCache, nil
 	}
 	objects, err := r.app.listAllResources(ctx, r.opts, "/api/v1/groups/")
@@ -2189,7 +2230,6 @@ func (r *principalResolver) groups(ctx context.Context) ([]principalGroup, error
 		groups = append(groups, principalGroup{ID: stringValue(object["id"]), Name: stringValue(object["name"])})
 	}
 	r.groupCache = groups
-	r.groupsRead = true
 	return groups, nil
 }
 
@@ -2200,11 +2240,9 @@ func grantSelector(grant accessGrant) (string, string) {
 	if grant.PrincipalName != "" {
 		return "name", grant.PrincipalName
 	}
-	if _, value, ok := splitPrincipalRef(grant.PrincipalRef); ok {
-		return "ref", value
-	}
 	if grant.PrincipalRef != "" {
-		return "ref", grant.PrincipalRef
+		_, value, _ := splitPrincipalRef(grant.PrincipalRef)
+		return "ref", value
 	}
 	return "", ""
 }
@@ -2214,36 +2252,12 @@ func splitPrincipalRef(ref string) (string, string, bool) {
 	if !ok {
 		return "", ref, false
 	}
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	prefix = strings.TrimSpace(prefix)
 	value = strings.TrimSpace(value)
 	if prefix != "user" && prefix != "group" {
 		return "", ref, false
 	}
 	return prefix, value, true
-}
-
-func decodePrincipalUsers(body []byte) ([]principalUser, error) {
-	objects, err := decodeResourceList(body)
-	if err != nil {
-		return nil, err
-	}
-	users := make([]principalUser, 0, len(objects))
-	for _, object := range objects {
-		users = append(users, principalUser{ID: stringValue(object["id"]), Email: stringValue(object["email"]), Name: stringValue(object["name"])})
-	}
-	return users, nil
-}
-
-func decodePrincipalGroups(body []byte) ([]principalGroup, error) {
-	objects, err := decodeResourceList(body)
-	if err != nil {
-		return nil, err
-	}
-	groups := make([]principalGroup, 0, len(objects))
-	for _, object := range objects {
-		groups = append(groups, principalGroup{ID: stringValue(object["id"]), Name: stringValue(object["name"])})
-	}
-	return groups, nil
 }
 
 func diffGrants(desired []accessGrant, current []accessGrant) ([]accessGrant, []accessGrant) {
@@ -2286,16 +2300,114 @@ func sortAccessGrants(grants []accessGrant) {
 	})
 }
 
-func accessGrantsFromValue(value any) []accessGrant {
-	body, err := json.Marshal(value)
-	if err != nil || bytes.Equal(body, []byte("null")) {
-		return nil
+func decodeAccessGrants(value any) ([]accessGrant, error) {
+	if value == nil {
+		return nil, nil
 	}
-	var grants []accessGrant
-	if err := json.Unmarshal(body, &grants); err != nil {
-		return nil
+	switch typed := value.(type) {
+	case []accessGrant:
+		if typed == nil {
+			return nil, nil
+		}
+		grants := make([]accessGrant, 0, len(typed))
+		for _, item := range typed {
+			grant, err := validateServerAccessGrant(item)
+			if err != nil {
+				return nil, err
+			}
+			grants = append(grants, grant)
+		}
+		return grants, nil
+	case []map[string]any:
+		if typed == nil {
+			return nil, nil
+		}
+		grants := make([]accessGrant, 0, len(typed))
+		for _, item := range typed {
+			grant, err := decodeServerAccessGrant(item)
+			if err != nil {
+				return nil, err
+			}
+			grants = append(grants, grant)
+		}
+		return grants, nil
+	case []any:
+		if typed == nil {
+			return nil, nil
+		}
+		grants := make([]accessGrant, 0, len(typed))
+		for _, item := range typed {
+			switch entry := item.(type) {
+			case accessGrant:
+				grant, err := validateServerAccessGrant(entry)
+				if err != nil {
+					return nil, err
+				}
+				grants = append(grants, grant)
+			case map[string]any:
+				grant, err := decodeServerAccessGrant(entry)
+				if err != nil {
+					return nil, err
+				}
+				grants = append(grants, grant)
+			default:
+				return nil, errors.New("access grant entry must be an object")
+			}
+		}
+		return grants, nil
+	default:
+		return nil, errors.New("access_grants must be an array")
 	}
-	return grants
+}
+
+func decodeServerAccessGrant(obj map[string]any) (accessGrant, error) {
+	if obj == nil {
+		return accessGrant{}, errors.New("access grant entry must be an object")
+	}
+	for _, forbidden := range []string{"principal_ref", "principal_email", "principal_name"} {
+		if _, exists := obj[forbidden]; exists {
+			return accessGrant{}, fmt.Errorf("server access grant cannot contain local selector field %q", forbidden)
+		}
+	}
+	readRequired := func(field string) (string, error) {
+		raw, ok := obj[field]
+		if !ok || raw == nil {
+			return "", fmt.Errorf("access grant field %q is required", field)
+		}
+		text, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("access grant field %q must be a string", field)
+		}
+		return text, nil
+	}
+	var grant accessGrant
+	var err error
+	if grant.PrincipalType, err = readRequired("principal_type"); err != nil {
+		return accessGrant{}, err
+	}
+	if grant.PrincipalID, err = readRequired("principal_id"); err != nil {
+		return accessGrant{}, err
+	}
+	if grant.Permission, err = readRequired("permission"); err != nil {
+		return accessGrant{}, err
+	}
+	return validateServerAccessGrant(grant)
+}
+
+func validateServerAccessGrant(grant accessGrant) (accessGrant, error) {
+	if grant.PrincipalRef != "" || grant.PrincipalEmail != "" || grant.PrincipalName != "" {
+		return accessGrant{}, errors.New("server access grant cannot contain local selector fields")
+	}
+	if grant.PrincipalType != "user" && grant.PrincipalType != "group" {
+		return accessGrant{}, fmt.Errorf("invalid access grant principal_type %q", grant.PrincipalType)
+	}
+	if strings.TrimSpace(grant.PrincipalID) == "" {
+		return accessGrant{}, errors.New(`access grant field "principal_id" must be a non-empty string`)
+	}
+	if grant.Permission != "read" && grant.Permission != "write" {
+		return accessGrant{}, fmt.Errorf("invalid access grant permission %q", grant.Permission)
+	}
+	return grant, nil
 }
 
 func diffSpec(desired map[string]any, current map[string]any) []fieldChange {
@@ -2322,67 +2434,12 @@ func jsonEqual(left any, right any) bool {
 	return reflect.DeepEqual(leftNorm, rightNorm)
 }
 
-func decodeResourceList(body []byte) ([]map[string]any, error) {
-	var array []map[string]any
-	if err := json.Unmarshal(body, &array); err == nil {
-		return array, nil
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(body, &object); err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"items", "data", "results", "users"} {
-		if raw, ok := object[key]; ok {
-			if err := json.Unmarshal(raw, &array); err != nil {
-				return nil, err
-			}
-			return array, nil
-		}
-	}
-	return nil, errors.New("expected JSON array or object with items")
-}
-
-func decodeModelList(body []byte) ([]map[string]any, int, error) {
-	var array []map[string]any
-	if err := json.Unmarshal(body, &array); err == nil {
-		return array, 0, nil
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(body, &object); err != nil {
-		return nil, 0, err
-	}
-	if raw, ok := object["items"]; ok {
-		if err := json.Unmarshal(raw, &array); err != nil {
-			return nil, 0, err
-		}
-		return array, intFromRawJSON(object["total"]), nil
-	}
-	return nil, 0, errors.New("expected JSON array or object with items")
-}
-
-func intFromRawJSON(raw json.RawMessage) int {
-	if raw == nil {
-		return 0
-	}
-	var number float64
-	if err := json.Unmarshal(raw, &number); err != nil {
-		return 0
-	}
-	return int(number)
-}
-
 func modelManagedSpec(object map[string]any) map[string]any {
 	spec := map[string]any{}
 	for _, field := range []string{"id", "base_model_id", "name", "meta", "params", "is_active"} {
 		if value, ok := object[field]; ok {
 			spec[field] = value
 		}
-	}
-	if spec["meta"] == nil {
-		spec["meta"] = map[string]any{}
-	}
-	if spec["params"] == nil {
-		spec["params"] = map[string]any{}
 	}
 	return spec
 }
@@ -2393,10 +2450,7 @@ func normalizeModelSpecForCompare(spec map[string]any) map[string]any {
 	if !ok {
 		return normalized
 	}
-	metaCopy := make(map[string]any, len(meta))
-	for key, value := range meta {
-		metaCopy[key] = value
-	}
+	metaCopy := copySpec(meta)
 	for _, key := range []string{"capabilities", "description", "knowledge", "profile_image_url", "background_image_url", "i18n", "voice", "voice_avatar"} {
 		if value, ok := metaCopy[key]; ok && value == nil {
 			delete(metaCopy, key)
@@ -2406,14 +2460,14 @@ func normalizeModelSpecForCompare(spec map[string]any) map[string]any {
 	return normalized
 }
 
-func functionSpecsForCompare(desired map[string]any, current map[string]any, kinds ...string) (map[string]any, map[string]any) {
+func functionSpecForCompare(desired map[string]any, current map[string]any, kind string) map[string]any {
 	desiredMeta, ok := desired["meta"].(map[string]any)
 	if _, supplied := desired["meta"]; supplied && !ok {
-		return desired, current
+		return current
 	}
 	currentMeta, ok := current["meta"].(map[string]any)
 	if !ok {
-		return desired, current
+		return current
 	}
 	normalizedCurrent := copySpec(current)
 	normalizedMeta := copySpec(currentMeta)
@@ -2431,13 +2485,13 @@ func functionSpecsForCompare(desired map[string]any, current map[string]any, kin
 	if _, managed := desiredMeta["i18n"]; !managed && normalizedMeta["i18n"] == nil {
 		delete(normalizedMeta, "i18n")
 	}
-	if len(kinds) > 0 && kinds[0] == "Function" {
+	if kind == "Function" {
 		if _, managed := desiredMeta["toggle"]; !managed {
 			delete(normalizedMeta, "toggle")
 		}
 	}
 	normalizedCurrent["meta"] = normalizedMeta
-	return desired, normalizedCurrent
+	return normalizedCurrent
 }
 
 func managedSpec(object map[string]any, fields []string) map[string]any {
@@ -2451,23 +2505,6 @@ func managedSpec(object map[string]any, fields []string) map[string]any {
 		}
 	}
 	return spec
-}
-
-func modelPayload(spec map[string]any) map[string]any {
-	payload := modelManagedSpec(spec)
-	if _, ok := spec["is_active"]; !ok {
-		delete(payload, "is_active")
-	}
-	return payload
-}
-
-func resourceName(object map[string]any, fields []string) string {
-	for _, field := range fields {
-		if value := stringValue(object[field]); value != "" {
-			return value
-		}
-	}
-	return ""
 }
 
 func stringValue(value any) string {
@@ -2486,36 +2523,4 @@ func copySpec(spec map[string]any) map[string]any {
 		copy[key] = value
 	}
 	return copy
-}
-
-func ensureIdentityFields(spec map[string]any, name string, fields []string) {
-	for _, field := range fields {
-		if field == "id" {
-			continue
-		}
-		if strings.TrimSpace(stringValue(spec[field])) != "" {
-			return
-		}
-	}
-	if len(fields) > 0 {
-		field := fields[0]
-		if field == "id" && len(fields) > 1 {
-			field = fields[1]
-		}
-		spec[field] = name
-	}
-}
-
-func splitCSV(value string) []string {
-	if strings.TrimSpace(value) == "" {
-		return nil
-	}
-	parts := strings.Split(value, ",")
-	result := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	return result
 }

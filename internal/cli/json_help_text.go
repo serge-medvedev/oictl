@@ -7,16 +7,6 @@ const nativeGrantsHelp = `
   Native API bodies use IDs, not local principal_ref/name/email selectors.
   [] replaces grants with an empty list; server sharing permissions still apply.`
 
-const localGrantsHelp = `  Required input: bare grant array or {"access_grants":[...]}.
-  null (including access_grants:null) is decoded as an empty list by the CLI.
-  Each grant requires principal_type:"user"|"group", principal_id:nonempty string,
-  permission:"read"|"write". principal_ref, principal_email and principal_name
-  are not accepted here (only declarative manifests resolve those selectors).
-  Duplicate grants are normalized.
-  [] explicitly clears grants; diff compares only, set replaces target grants
-  while retaining the remaining terminal-server configuration.
-  --out writes the result to a file instead of stdout.`
-
 const modelFieldsHelp = `  Model object: required id: string, name: string, meta: object,
   params: object. Creation/import IDs must be nonempty and at most 256 characters.
   base_model_id: optional nullable string, server default null;
@@ -32,7 +22,7 @@ const modelFieldsHelp = `  Model object: required id: string, name: string, meta
 
 const modelIDHelp = `
   CLI inserts the positional model ID into the object; a conflicting id fails.
-  No body means {"id":<model-id>}; supply other fields required by the endpoint.`
+  Supply the other fields required by the endpoint.`
 
 const toolServerFieldsHelp = `  Connection object: required url, path: strings; required but nullable
   auth_type, key: strings and config: object. Optional nullable type:string
@@ -49,12 +39,6 @@ const terminalFieldsHelp = `  Connection object: required url:string. Optional n
   enabled: optional nullable boolean, default true; config: optional nullable
   extensible object, default null. config.access_grants is an array of grants;
   other config keys belong to the terminal server. Defaults are server-owned.` + nativeGrantsHelp
-
-const optionalForwardedHelp = `  Optional forwarded JSON body. This operation defines
-  no request body and does not interpret JSON fields; no fields are required.
-  The CLI still forwards a supplied body unchanged, including on GET/DELETE.
-  Extensions may interpret it; their contract belongs to the selected endpoint.
-  The empty object below illustrates forwarding, not an upstream requirement.`
 
 const knowledgeFieldsHelp = `  JSON object: required name and description strings.
   access_grants: optional nullable array of grant objects, default null.
@@ -147,8 +131,6 @@ const channelFieldsHelp = `  Required JSON object. name:optional string, server 
 
 const channelWebhookHelp = `  JSON object: required name:string (CLI creation requires nonempty);
   optional nullable profile_image_url:string, server default null.
-  --name NAME and --profile-image-url URL are convenience inputs.
-  Explicit JSON takes precedence, not a merge with convenience fields.
   The server validates profile image URLs.`
 
 const eventWebhookFieldsHelp = `  events:optional nullable array of strings; null/[] normalizes to ["*"].
@@ -167,16 +149,7 @@ const groupFieldsHelp = `  Required JSON object: name:string, description:string
 
 const groupMembersHelp = `  JSON object: user_ids:optional nullable array of strings, default null.
   Supply an array of IDs to add/remove membership. Omission/null is not an
-  all-users selector. Alternatively provide positional <user-id>... with no body;
-  CLI builds {"user_ids":[...]}. Explicit JSON supersedes positional user IDs.`
-
-const uiPatchHelp = `  Required direct JSON UI object, NOT {"ui":{...}}. Keys/value types belong
-  to the deployment UI settings extension (for example theme:string).
-  This cross-user route is a deployment extension, not standard upstream;
-  --allow-ui-settings-extension is required even for previews.
-  A top-level toolServers key requires --allow-sensitive-ui-keys.
-  Merge/null/default semantics belong to that extension; CLI sends JSON unchanged.
-  Example is illustrative, not a universal UI schema.`
+  all-users selector. Supply the JSON body explicitly.`
 
 const automationHelp = `  Required JSON object: name:string and data:object (required).
   data requires prompt:string, model_id:string, rrule:string (recurrence rule).
@@ -245,10 +218,7 @@ const skillFieldsHelp = `  Required JSON object: id and name are required string
   meta.i18n:optional nullable locale-to-string-map object. is_active:boolean=true
   on creation; access_grants:optional nullable grant array=null;
   commit_message:optional nullable string records a revision message.
-  Alternative: --manifest PATH reads Markdown with limited frontmatter, not JSON.
-  Supported frontmatter: id/name/description strings, is_active boolean, tags list;
-  body becomes content. Complex packages/grants require JSON. Choose one source.
-  --manifest - is a literal filename; boolean --manifest supplies no payload.` + nativeGrantsHelp
+  Supply the native JSON object through --data or --file.` + nativeGrantsHelp
 
 const skillCreateHelp = skillFieldsHelp + `
   Creation lowercases id and replaces spaces with hyphens; normalized IDs must
@@ -289,8 +259,7 @@ const openAIOptionsHelp = `  Known optional options: enable:boolean (reader defa
   auth_type:string (default "bearer"), azure:boolean, provider:string,
   api_version:string, api_type:string, connection_type:string.
   Provider/auth mode determines applicable options; there is no fixed universal
-  required option set. Azure legacy verification defaults api_version to
-  "2023-03-15-preview" when empty. CLI neither validates nor inserts these values.`
+  required option set. The CLI forwards provider options without inserting values.`
 
 const ollamaConfigHelp = `  Required JSON object: OLLAMA_BASE_URLS:array of strings and
   OLLAMA_API_CONFIGS:object. ENABLE_OLLAMA_API:optional nullable boolean, default null.

@@ -23,8 +23,8 @@ The CLI SHALL allow a user to inspect a single model record by model identifier.
 The CLI SHALL provide commands to create, update, toggle, update access grants for, delete, and delete all model records using Open WebUI model endpoints.
 
 #### Scenario: Model is created
-- **WHEN** the user runs `oictl models create --file model.json` and `model.json` omits `params`
-- **THEN** the CLI submits the JSON payload to the model creation endpoint with `params` defaulted to an empty object
+- **WHEN** the user runs `oictl models create --file model.json`
+- **THEN** the CLI submits the JSON payload to the model creation endpoint without inserting default `params`
 - **AND** the CLI prints the created model response
 
 #### Scenario: Model is updated
@@ -42,46 +42,44 @@ The CLI SHALL provide commands to export models, import models, and synchronize 
 - **WHEN** the user runs `oictl models export --out models.json`
 - **THEN** the CLI writes the exported model JSON to the requested output path
 
-#### Scenario: Models are imported with omitted params
-- **WHEN** the user runs `oictl models import --file models.json` and an imported model omits `params`
-- **THEN** the CLI sends that model import payload with `params` defaulted to an empty object
+#### Scenario: Models are imported with native envelope
+- **WHEN** the user runs `oictl models import --file models.json` where `models.json` is a `{"models":[...]}` JSON object
+- **THEN** the CLI sends the JSON object to the model import endpoint without inserting default `params`
 
-#### Scenario: Models are synchronized
-- **WHEN** the user runs `oictl models sync` and a synchronized model payload omits `params`
-- **THEN** the CLI calls the model sync endpoint with `params` defaulted to an empty object for that model payload
+#### Scenario: Models are synchronized with native envelope
+- **WHEN** the user runs `oictl models sync --file models.json` where `models.json` is a `{"models":[...]}` JSON object
+- **THEN** the CLI calls the model sync endpoint without inserting default `params`
+- **AND** the CLI requires `--yes` when the `models` array is empty
 - **AND** the CLI prints the synchronized models response
 
+#### Scenario: Non-object model inventory payload is rejected
+- **WHEN** the user supplies a JSON array instead of a `{"models":[...]}` object to `oictl models import` or `oictl models sync`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports that an object containing a `models` array is required
+
 ### Requirement: Model command authorization
-The CLI SHALL rely on Open WebUI authorization for model commands and SHALL surface authorization failures consistently.
+The CLI SHALL rely on Open WebUI authorization and HTTP status reporting for model commands and SHALL surface non-2xx responses consistently.
 
 #### Scenario: Admin-only model action is forbidden
 - **WHEN** Open WebUI returns 401 or 403 for a model command
 - **THEN** the CLI exits non-zero and includes the response status and detail in stderr
 
-### Requirement: Model delete reports missing models clearly
-The CLI SHALL translate Open WebUI's known misleading missing-model delete response, HTTP `401` with not-found detail from `/api/v1/models/model/delete`, into a clear not-found result for `oictl models delete` without masking ordinary authorization failures.
-
-#### Scenario: Missing model delete reports not found
-- **WHEN** the user runs `oictl models delete <model-id>` and Open WebUI returns HTTP `401` with not-found detail from the model delete endpoint
-- **THEN** the CLI exits non-zero and reports that the model was not found, including the target model identifier where appropriate
-
-#### Scenario: Real authorization failure remains authorization failure
-- **WHEN** the user runs `oictl models delete <model-id>` and Open WebUI returns an authorization failure that does not match the known missing-model response
-- **THEN** the CLI exits non-zero and surfaces the authorization status and detail without reclassifying it as not found
+#### Scenario: Model delete surfaces server status directly
+- **WHEN** Open WebUI returns a non-2xx status or `false` result for `oictl models delete <model-id>`
+- **THEN** the CLI exits non-zero and reports the server status and detail or deletion failure without remapping HTTP 401 responses
 
 ### Requirement: Model records are manageable by declarative manifests
 The CLI SHALL allow Open WebUI model records to be managed through `oictl manifests diff`, `oictl manifests apply`, and `oictl manifests sync` using `kind: Model` manifests.
 
 #### Scenario: Model manifest creates a model record
 - **WHEN** the user runs `oictl manifests apply --file model.json` and the `Model` manifest does not match an existing remote model
-- **THEN** the CLI sends the manifest `spec` to the Open WebUI model creation endpoint with the model identifier resolved from `metadata.name` or `spec.id`
+- **THEN** the CLI sends the manifest `spec` containing explicit `id`, `name`, `meta`, and `params` to the Open WebUI model creation endpoint
 
 #### Scenario: Model manifest updates a model record
 - **WHEN** the user runs `oictl manifests apply --file model.json` and the remote model has different managed fields
 - **THEN** the CLI sends the updated model payload to the Open WebUI model update endpoint and reports the changed fields
 
 #### Scenario: Model manifest deletes an omitted model during sync
-- **WHEN** the user runs `oictl manifests sync --scope models --file manifests/ --yes` and a remote model in scope is omitted from the manifest set
+- **WHEN** the user runs `oictl manifests sync --scope models --directory manifests/ --yes` and a remote model in scope is omitted from the manifest set
 - **THEN** the CLI deletes that model through the Open WebUI model delete endpoint
 
 #### Scenario: Model manifest updates access grants
@@ -117,14 +115,14 @@ The CLI SHALL reconcile `kind: Model` manifests through Open WebUI model list, g
 ### Requirement: Model manifests validate required payload fields
 The CLI SHALL validate model manifest payloads before mutation so that required Open WebUI model fields are present and consistent.
 
-#### Scenario: Model id defaults from metadata name
-- **WHEN** a model manifest omits `spec.id` and declares `metadata.name: llama-ops`
-- **THEN** the CLI uses `llama-ops` as the model `id` in create and update payloads
+#### Scenario: Model id is required and matches metadata name
+- **WHEN** a model manifest omits `spec.id` or supplies a `spec.id` different from `metadata.name`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports that `spec.id` is required and must match `metadata.name`
 
 #### Scenario: Model name is required
 - **WHEN** a model manifest omits `spec.name`
 - **THEN** the CLI exits non-zero and reports that `spec.name` is required for `kind: Model`
 
-#### Scenario: Model meta and params default to objects
-- **WHEN** a model manifest omits `spec.meta` or `spec.params`
-- **THEN** the CLI plans and applies the model with empty object values for the omitted fields
+#### Scenario: Model meta and params are required objects
+- **WHEN** a model manifest omits `spec.meta` or `spec.params`, or sets either to `null`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports that `spec.meta` and `spec.params` must be non-null objects

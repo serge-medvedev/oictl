@@ -48,15 +48,19 @@ The CLI SHALL provide commands to create, update, delete, and move files among k
 - **THEN** the CLI submits the move request and prints the server result
 
 ### Requirement: Knowledge indexing and sync
-The CLI SHALL provide commands for knowledge reindexing, metadata reindexing, reset, sync diff, and sync cleanup operations.
+The CLI SHALL provide commands for knowledge reindexing, metadata reindexing, reset, and sync `diff` and `cleanup` operations, rejecting unsupported sync subcommands before sending requests. Bodyless knowledge commands (`get`, `export`, `delete`, `reset`, `reindex`, `metadata-reindex`, and `dirs delete`) SHALL not accept `--data` or `--file`.
 
 #### Scenario: Knowledge base is reindexed
-- **WHEN** the user runs `oictl knowledge reindex --file request.json`
-- **THEN** the CLI submits the reindex request and prints the boolean server result
+- **WHEN** the user runs `oictl knowledge reindex`
+- **THEN** the CLI submits the reindex request without a request body and prints the boolean server result
 
 #### Scenario: Sync diff is requested
 - **WHEN** the user runs `oictl knowledge sync diff <knowledge-id> --file request.json`
 - **THEN** the CLI submits the sync diff request and prints the diff response
+
+#### Scenario: Unsupported knowledge sync subcommand is rejected
+- **WHEN** the user runs `oictl knowledge sync unknown <knowledge-id>`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and reports the unknown knowledge sync command
 
 ### Requirement: Knowledge authorization
 The CLI SHALL rely on Open WebUI permissions for knowledge commands and SHALL surface authorization failures consistently.

@@ -69,17 +69,17 @@ The chat command family SHALL support server-backed chat metadata and workflow o
 - **THEN** the CLI sends the share request to Open WebUI and prints the returned shared-chat metadata
 
 #### Scenario: User updates a tag
-- **WHEN** a user runs `oictl chats tags set <chat-id> --tag ops`
-- **THEN** the CLI sends the tag update request as a single `TagForm` object containing `name`
+- **WHEN** a user runs `oictl chats tags set <chat-id> --data '{"name":"ops"}'`
+- **THEN** the CLI sends the supplied `TagForm` JSON payload to Open WebUI
 - **AND** the CLI returns the updated chat metadata from Open WebUI
 
-#### Scenario: User supplies multiple tag convenience flags
-- **WHEN** a user runs `oictl chats tags set <chat-id> --tag ops --tag review`
-- **THEN** the CLI rejects the command with a clear error before contacting Open WebUI
+#### Scenario: Tag mutation requires a JSON payload
+- **WHEN** a user runs `oictl chats tags set <chat-id>` or `oictl chats tags delete <chat-id>` without `--data` or `--file`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that a tag payload is required
 
 #### Scenario: User compacts a chat
-- **WHEN** a user runs `oictl chats compact <chat-id> --model <model-id>`
-- **THEN** the CLI requests server-side compaction for the chat and model and reports the server result
+- **WHEN** a user runs `oictl chats compact <chat-id> --data '{"model":"<model-id>"}'`
+- **THEN** the CLI forwards the optional JSON compaction payload to Open WebUI and reports the server result
 
 ### Requirement: Chat destructive operations require explicit intent
 The chat command family SHALL require explicit chat identifiers and destructive confirmation for operations that delete or irreversibly alter chat records.

@@ -1,7 +1,7 @@
 # channels-control Specification
 
 ## Purpose
-TBD - created by archiving change add-channels-control. Update Purpose after archive.
+Define commands for managing Open WebUI channels, members, messages, pins, and reactions.
 ## Requirements
 ### Requirement: CLI exposes channel control commands
 The CLI SHALL expose `oictl channels` as the command family for typed Open WebUI channel, member, message, pin, and reaction operations.
@@ -22,8 +22,8 @@ The channel command family SHALL support listing, retrieving, creating, updating
 - **THEN** the CLI requests the Open WebUI channel list and returns only channels included by the server response
 
 #### Scenario: Unsupported channel list filters fail locally
-- **WHEN** a user supplies `--page`, `--query`, `--q`, `--order-by`, or `--direction` to `oictl channels list`
-- **THEN** the CLI exits non-zero before any request because the original channel inventory endpoint does not implement those filters
+- **WHEN** a user supplies `--page`, `--query`, `--order-by`, or `--direction` to `oictl channels list`
+- **THEN** the CLI exits non-zero before any request because the channel inventory endpoint does not implement those filters
 
 #### Scenario: User gets a channel
 - **WHEN** a verified user runs `oictl channels get <channel-id> --output json`
@@ -62,17 +62,11 @@ The channel command family SHALL support server-backed member listing, member ad
 
 #### Scenario: User updates own active member state
 - **WHEN** a verified user runs `oictl channels members active <channel-id> --data '{"is_active":false}' --output json`
-- **THEN** the CLI forwards the active-state payload to Open WebUI and prints the server response
+- **THEN** the CLI forwards the native `is_active` payload unchanged to Open WebUI and prints the server response
 
-#### Scenario: User updates own active member state with active alias
-- **WHEN** a verified user runs `oictl channels members active <channel-id> --data '{"active":false}' --output json`
-- **THEN** the CLI sends `is_active: false` to Open WebUI instead of `active`
-- **AND** the CLI prints the server response
-
-#### Scenario: Explicit is_active takes precedence over active alias
-- **WHEN** a verified user runs `oictl channels members active <channel-id> --data '{"active":true,"is_active":false}' --output json`
-- **THEN** the CLI sends `is_active: false` to Open WebUI
-- **AND** the CLI does not let the `active` alias override the explicit `is_active` value
+#### Scenario: Non-canonical active field is not rewritten
+- **WHEN** a verified user supplies `{"active":false}` to `oictl channels members active <channel-id>`
+- **THEN** the CLI forwards the JSON unchanged without rewriting `active` to `is_active`
 
 ### Requirement: Channel message commands manage message content
 The channel command family SHALL support listing, posting, retrieving, updating, threading, and deleting channel messages, and SHALL pass message mutation payloads through to Open WebUI.
@@ -125,19 +119,19 @@ The channel command family SHALL support listing pinned messages and pinning or 
 - **THEN** the CLI sends an unpin request for the message to Open WebUI and prints the server response
 
 ### Requirement: Channel reaction commands manage message reactions
-The channel command family SHALL support adding and removing reactions on channel messages through Open WebUI.
+The channel command family SHALL support adding and removing reactions on channel messages through Open WebUI using JSON payloads supplied via `--data` or `--file`.
 
 #### Scenario: User adds a reaction
-- **WHEN** a verified user runs `oictl channels reactions add <channel-id> <message-id> --name thumbs-up --output json`
-- **THEN** the CLI sends the reaction add request to Open WebUI and prints the server response
+- **WHEN** a verified user runs `oictl channels reactions add <channel-id> <message-id> --data '{"name":"thumbs-up"}' --output json`
+- **THEN** the CLI sends the JSON reaction payload to Open WebUI and prints the server response
 
 #### Scenario: User removes a reaction
-- **WHEN** a verified user runs `oictl channels reactions remove <channel-id> <message-id> --name thumbs-up --output json`
-- **THEN** the CLI sends the reaction remove request to Open WebUI and prints the server response
+- **WHEN** a verified user runs `oictl channels reactions remove <channel-id> <message-id> --data '{"name":"thumbs-up"}' --output json`
+- **THEN** the CLI sends the JSON reaction payload to Open WebUI and prints the server response
 
-#### Scenario: Reaction payload can be supplied as JSON
-- **WHEN** a verified user runs `oictl channels reactions add <channel-id> <message-id> --data '{"name":"eyes"}' --output json`
-- **THEN** the CLI sends the supplied JSON reaction payload to Open WebUI instead of inventing a local reaction schema
+#### Scenario: Reaction payload is required
+- **WHEN** a user runs `oictl channels reactions add <channel-id> <message-id>` without `--data` or `--file`
+- **THEN** the CLI exits non-zero before contacting Open WebUI and explains that a reaction payload is required
 
 ### Requirement: Channel commands preserve server authorization
 The channel command family SHALL rely on Open WebUI for channel feature enablement, membership checks, access grants, author checks, admin checks, and resource existence decisions.
